@@ -19,6 +19,7 @@ import {
   decodeRecord,
   isObject,
   isUuid,
+  JOURNAL_ENTRY_PREFIX,
   KR_VALUE_PREFIX,
   MODEL_VERSION,
   splitRecord,
@@ -147,11 +148,12 @@ export function editorRecordAt<Kind extends 'initiative' | 'task-meta'>(
   kind: Kind,
 ): Extract<StoredRecord, { kind: Kind }> | undefined;
 export function editorRecordAt(state: PlanState, key: string, kind?: 'initiative' | 'task-meta') {
-  if (key.startsWith(KR_VALUE_PREFIX)) return undefined;
+  if (key.startsWith(KR_VALUE_PREFIX) || key.startsWith(JOURNAL_ENTRY_PREFIX)) return undefined;
   const decoded = decodeRecord(key, state.entries[key] ?? '');
   if (!decoded.ok) return undefined;
   const record = decoded.value;
-  if ('kind' in record && record.kind === 'kr-value') return undefined;
+  if ('kind' in record && (record.kind === 'kr-value' || record.kind === 'journal-entry'))
+    return undefined;
   return kind === undefined || ('kind' in record && record.kind === kind) ? record : undefined;
 }
 
