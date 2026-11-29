@@ -8,9 +8,9 @@ import { resolveLinkedReferences, type LinkedReferences } from './app/initiative
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
 import {
   projectQuarterSnapshot,
-  settleQuarterRead,
+  settleQuarterRoute,
   type QuarterReadOutcome,
-  type QuarterReadState,
+  type QuarterRoute,
 } from './app/quarter-review';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
@@ -45,14 +45,6 @@ interface ViewActions {
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
 }
-
-type QuarterRoute =
-  | { readonly screen: 'list'; readonly selected: string | null }
-  | {
-      readonly screen: 'quarter';
-      readonly selected: string | null;
-      readonly read: QuarterReadState;
-    };
 
 const emptyLinks: LinkedReferences = {
   projects: {},
@@ -172,23 +164,12 @@ function View() {
       const replaced = wipe !== undefined && wipe !== seenWipe;
       if (wipe !== undefined) seenWipe = wipe;
       if (!quarterOpen && !replaced) return;
-      setQuarter((route) => {
-        const selected = replaced ? null : route.selected;
-        if (route.screen === 'list') return { ...route, selected };
-
-        const read = settleQuarterRead(route.read, outcome);
-        if (read === route.read) return route;
-        return {
-          ...route,
-          selected: selected ?? initialQuarter(route.read, read, replaced),
-          read,
-        };
-      });
+      setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
     }
 
-    async function publish(snapshot: ReadSnapshot) {
+    async function publish(snapshot: ReadSnapshot, sameRoute = () => true) {
       const stamp = stamps.get(snapshot) ?? 0;
-      const latest = () => active && stamp >= displayed;
+      const latest = () => active && sameRoute() && stamp >= displayed;
       const listed = await drafts.list();
       const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
       if (!latest()) return;
@@ -218,6 +199,7 @@ function View() {
     async function load(initial = false) {
       const fromQuarter = quarterOpen;
       const boundary = routeBoundary;
+      const sameRoute = () => routeBoundary === boundary;
       try {
         const key = editor.view().key;
         const updateOpen = editor.beginRefresh();
@@ -226,7 +208,7 @@ function View() {
         const keys = [...(key ? [key] : []), ...(draftKey ? [draftKey] : [])];
         const result = await readWithCompatibility(keys, observeQuarterRead);
         const [listed] = await Promise.all([
-          publish(result),
+          publish(result, fromQuarter ? sameRoute : undefined),
           updateOpen(result),
           updateMeasurements(result),
         ]);
@@ -241,8 +223,7 @@ function View() {
           }
         }
       } catch {
-        if (active && !fromQuarter && routeBoundary === boundary)
-          setMessage('Не удалось прочитать данные.');
+        if (active && !fromQuarter && sameRoute()) setMessage('Не удалось прочитать данные.');
       }
     }
 
@@ -254,11 +235,14 @@ function View() {
       if (editor.view().key || quarterOpen) return;
       quarterOpen = true;
       const stamp = (routeBoundary = readNumber);
-      setQuarter(({ selected }) => ({
-        screen: 'quarter',
-        selected,
-        read: { kind: 'loading', stamp },
-      }));
+      setQuarter((route) => {
+        const key = route.screen === 'list' ? route.selected : null;
+        return {
+          screen: 'quarter',
+          selection: key === null ? { kind: 'pending', key } : { kind: 'explicit', key },
+          read: { kind: 'loading', stamp },
+        };
+      });
       refresh();
     }
 
@@ -266,7 +250,14 @@ function View() {
       if (!quarterOpen) return;
       quarterOpen = false;
       routeBoundary = readNumber;
-      setQuarter(({ selected }) => ({ screen: 'list', selected }));
+      setQuarter((route) =>
+        route.screen === 'quarter'
+          ? {
+              screen: 'list',
+              selected: route.selection.kind === 'explicit' ? route.selection.key : null,
+            }
+          : route,
+      );
     }
 
     async function openCard(key: string, draftKey?: string, clarify = false) {
@@ -365,10 +356,14 @@ function View() {
   const quarterView =
     quarter.screen === 'quarter' && !view.key
       ? {
-          model: projectQuarterSnapshot(quarter.read, quarter.selected),
+          model: projectQuarterSnapshot(quarter.read, quarter.selection.key),
           hookFailure,
-          onSelect: (selected: string | null) => {
-            setQuarter((route) => (route.screen === 'quarter' ? { ...route, selected } : route));
+          onSelect: (key: string | null) => {
+            setQuarter((route) =>
+              route.screen === 'quarter'
+                ? { ...route, selection: { kind: 'explicit', key } }
+                : route,
+            );
           },
           onBack: actions.closeQuarter,
           onClarify: actions.clarifyQuarter,
@@ -400,18 +395,6 @@ function View() {
       back={actions.back}
     />
   );
-}
-
-function initialQuarter(
-  previous: QuarterReadState,
-  read: QuarterReadState,
-  replaced: boolean,
-): string | null {
-  if (read.kind !== 'received' || (!replaced && previous.kind !== 'loading' && previous.snapshot))
-    return null;
-  const { incomplete, labels } = projectQuarterSnapshot(read, null);
-  const only = labels[0];
-  return !incomplete && labels.length === 1 && only?.kind === 'period' ? only.key : null;
 }
 
 const root = document.getElementById('app');

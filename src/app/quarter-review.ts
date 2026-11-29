@@ -16,6 +16,18 @@ export type QuarterReadState =
   | Extract<QuarterReadOutcome, { kind: 'received' }>
   | { readonly stamp: number; readonly kind: 'rejected'; readonly snapshot?: ReadSnapshot };
 
+type QuarterSelection =
+  | { readonly kind: 'pending'; readonly key: null }
+  | { readonly kind: 'resolved' | 'explicit'; readonly key: string | null };
+
+export type QuarterRoute =
+  | { readonly screen: 'list'; readonly selected: string | null }
+  | {
+      readonly screen: 'quarter';
+      readonly selection: QuarterSelection;
+      readonly read: QuarterReadState;
+    };
+
 type EmptyReason = 'absent' | 'partial';
 type ReviewKeyResult = QuarterKeyResult & { readonly emptyReason?: EmptyReason };
 type ReviewObjective = Omit<QuarterObjective, 'keyResults'> & {
@@ -43,6 +55,31 @@ export function settleQuarterRead(
   if (event.kind === 'received') return event;
   const snapshot = state.kind === 'loading' ? undefined : state.snapshot;
   return snapshot ? { ...event, snapshot } : event;
+}
+
+export function settleQuarterRoute(
+  route: QuarterRoute,
+  outcome: QuarterReadOutcome,
+  replaced: boolean,
+): QuarterRoute {
+  if (route.screen === 'list') return replaced ? { ...route, selected: null } : route;
+  const read = settleQuarterRead(route.read, outcome);
+  if (read === route.read) return route;
+  const selection = settleQuarterSelection(route.selection, read, replaced);
+  return { ...route, selection, read };
+}
+
+function settleQuarterSelection(
+  selection: QuarterSelection,
+  read: QuarterReadState,
+  replaced: boolean,
+): QuarterSelection {
+  if (selection.kind !== 'pending') return replaced ? { kind: 'resolved', key: null } : selection;
+  if (read.kind !== 'received') return selection;
+  const { incomplete, labels } = projectQuarterSnapshot(read, null);
+  if (incomplete) return selection;
+  const only = labels.length === 1 ? labels[0] : undefined;
+  return { kind: 'resolved', key: only?.kind === 'period' ? only.key : null };
 }
 
 export function projectQuarterSnapshot(
