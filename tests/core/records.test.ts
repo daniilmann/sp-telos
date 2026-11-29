@@ -8,6 +8,7 @@ import {
   MAX_RECORD_BYTES,
   splitRecord,
   WIPE_KEY,
+  type StoredRecord,
 } from '../../src/core/records';
 
 const annualGoalKey = 'annual-goal:00000000-0000-4000-8000-000000000001';
@@ -63,8 +64,28 @@ describe('journal records', () => {
     kind: 'journal-entry',
     createdAt: at + 1,
     text: '  Строка 📝\n<b>"test"</b>\\  ',
-  };
-  const tombstone = { v: 2, ver, at, deleted: true };
+  } as const;
+  const tombstone = { v: 2, ver, at, deleted: true } as const;
+
+  it('sorts live journal rows by createdAt and then ASCII key', async () => {
+    const { journalRows } = await import('../../src/core/journal-entries');
+    const row = (suffix: string, createdAt: number, editedAt: number) => ({
+      ...entry,
+      key: `journal-entry:00000000-0000-4000-8000-00000000001${suffix}`,
+      createdAt,
+      at: editedAt,
+    });
+    const newer = row('f', at + 2, at);
+    const first = row('B', at + 1, at + 20);
+    const second = row('C', at + 1, at + 40);
+    const third = row('a', at + 1, at + 30);
+    const deleted = { ...tombstone, key } satisfies StoredRecord & { key: string };
+    const legacy = { ...annualGoal, v: 1, ver, at, key: annualGoalKey } as const;
+    const rows = [third, second, deleted, legacy, first, newer];
+    const before = structuredClone(rows);
+    expect(journalRows(rows)).toStrictEqual([newer, first, second, third]);
+    expect(rows).toStrictEqual(before);
+  });
 
   it('decodes a standalone v2 entry and preserves the original text', () => {
     expect(decodeRecord(key, canonicalJson(entry))).toStrictEqual({ ok: true, value: entry });
@@ -173,27 +194,15 @@ describe('KR measurement records', () => {
     expect.soft(applyPlan(applied, plan)).toEqual(applied);
 
     const newer = canonicalJson({ ...measurement, ver: nextVer });
+    const changed = { ...write, value: canonicalJson({ ...measurement, value: 'Подмена' }) };
+    const overwrite = { ...write, value: newer, base: measurement.ver };
+    const deleted = canonicalJson({ v: 2, ver: nextVer, at, deleted: true });
     const cases = [
       ['different stored bytes', `${write.value}\n`, write, 'invalid'],
-      [
-        'different value at the same version',
-        write.value,
-        { ...write, value: canonicalJson({ ...measurement, value: 'Подмена' }) },
-        'invalid',
-      ],
+      ['different value at the same version', write.value, changed, 'invalid'],
       ['new version at the same key', write.value, { ...write, value: newer }, 'stale'],
-      [
-        'overwrite against the current version',
-        write.value,
-        { ...write, value: newer, base: measurement.ver },
-        undefined,
-      ],
-      [
-        'tombstoned measurement',
-        canonicalJson({ v: 2, ver: nextVer, at, deleted: true }),
-        write,
-        'stale',
-      ],
+      ['overwrite against the current version', write.value, overwrite, undefined],
+      ['tombstoned measurement', deleted, write, 'stale'],
     ] as const;
     for (const [label, raw, attemptWrite, reason] of cases) {
       const state = { entries: { ...before.entries, [key]: raw } };
@@ -353,6 +362,7 @@ describe('Read old values and migrate only on a manual write', () => {
 describe('closed v1 and v2 value schemas', () => {
   const legacyOnly = { v: 1, ver, at };
   const current = { v: 2, ver, at };
+  const invalid = { ok: false, reason: 'invalid' };
   const { cadence, ...regularFields } = initiative;
   const oneOff = { ...regularFields, initiativeType: 'one-off' };
   const openTask = { kind: 'task-meta', taskKey: taskMeta.taskKey, directKrKeys: [] };
@@ -371,10 +381,7 @@ describe('closed v1 and v2 value schemas', () => {
   ])('accepts only the v2 record shape at %s (%j)', (key, record) => {
     const value = { ...current, ...record };
     expect(decodeRecord(key, canonicalJson(value))).toStrictEqual({ ok: true, value });
-    expect(decodeRecord(key, canonicalJson({ ...value, extra: true }))).toStrictEqual({
-      ok: false,
-      reason: 'invalid',
-    });
+    expect(decodeRecord(key, canonicalJson({ ...value, extra: true }))).toStrictEqual(invalid);
   });
 
   it.each([
@@ -385,9 +392,8 @@ describe('closed v1 and v2 value schemas', () => {
     [initiativeKey, tombstone],
     [taskMetaKey, tombstone],
   ])('rejects new fields and kinds under v1 at %s (%j)', (key, record) => {
-    expect(decodeRecord(key, canonicalJson({ ...legacyOnly, ...record }))).toMatchObject({
-      ok: false,
-    });
+    const decoded = decodeRecord(key, canonicalJson({ ...legacyOnly, ...record }));
+    expect(decoded).toMatchObject({ ok: false });
   });
 
   it.each([
@@ -411,10 +417,7 @@ describe('closed v1 and v2 value schemas', () => {
     [taskMetaKey, { ...taskMeta, directKrKeys: [objectiveKey] }],
     [taskMetaKey, { ...taskMeta, directKrKeys: null }],
   ])('rejects malformed v2 data at %s (%j)', (key, record) => {
-    expect(decodeRecord(key, canonicalJson({ ...current, ...record }))).toStrictEqual({
-      ok: false,
-      reason: 'invalid',
-    });
+    expect(decodeRecord(key, canonicalJson({ ...current, ...record }))).toStrictEqual(invalid);
   });
 
   it.each([
