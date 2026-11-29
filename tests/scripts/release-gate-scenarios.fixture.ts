@@ -32,15 +32,57 @@ const candidate = {
   'initiative-task-backup.spec.ts': ['Import a full synthetic backup in an isolated profile'],
 } as const;
 
+// The required list from the published v0.3.0 release gate.
+const published = {
+  ...candidate,
+  'kr-values.spec.ts': [
+    'Record measurements and read them on two devices',
+    'Keep a visible measurement unconfirmed when its receipt is unavailable',
+  ],
+} as const;
+
+export const quarterReviewFile = 'quarter-review.spec.ts';
+
 export const historicalScenarios = {
   original,
   candidate,
-  // The required list from the published v0.3.0 release gate.
-  published: {
-    ...candidate,
-    'kr-values.spec.ts': [
-      'Record measurements and read them on two devices',
-      'Keep a visible measurement unconfirmed when its receipt is unavailable',
-    ],
+  published,
+  firstQuarterCandidate: {
+    ...published,
+    [quarterReviewFile]: ['Show recorded facts at quarter close'],
   },
 } as const;
+
+export const quarterReviewTitles = [
+  ...historicalScenarios.firstQuarterCandidate[quarterReviewFile],
+  'Refresh quarter facts on two devices',
+];
+
+export const finalCandidateScenarios = {
+  ...historicalScenarios.firstQuarterCandidate,
+  [quarterReviewFile]: quarterReviewTitles,
+};
+
+export type ScenarioList = Record<string, readonly string[]>;
+
+export function completedBrowserReport(scenarios: ScenarioList = original) {
+  return {
+    suites: Object.entries(scenarios).map(([file, titles]) => ({
+      title: file,
+      file,
+      specs: titles.map((title, index) => ({
+        title,
+        file,
+        id: `${file}-${String(index)}`,
+        ok: true,
+        tests: [
+          {
+            expectedStatus: 'passed',
+            status: 'expected',
+            results: [{ status: 'passed' }] as { status: string; retry?: number }[],
+          },
+        ],
+      })),
+    })),
+  };
+}

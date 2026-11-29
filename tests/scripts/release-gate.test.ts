@@ -5,7 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { historicalScenarios } from './release-gate-scenarios.fixture';
+import {
+  completedBrowserReport,
+  finalCandidateScenarios,
+  historicalScenarios,
+  quarterReviewFile,
+  quarterReviewTitles,
+  type ScenarioList,
+} from './release-gate-scenarios.fixture';
 
 interface Step {
   uses?: string;
@@ -160,33 +167,12 @@ const {
   original: browserScenarios,
   candidate: candidateScenarios,
   published: publishedScenarios,
+  firstQuarterCandidate: firstQuarterScenarios,
 } = historicalScenarios;
-
-function completedBrowserReport(scenarios: Record<string, readonly string[]> = browserScenarios) {
-  return {
-    suites: Object.entries(scenarios).map(([file, titles]) => ({
-      title: file,
-      file,
-      specs: titles.map((title, index) => ({
-        title,
-        file,
-        id: `${file}-${String(index)}`,
-        ok: true,
-        tests: [
-          {
-            expectedStatus: 'passed',
-            status: 'expected',
-            results: [{ status: 'passed' }] as { status: string; retry?: number }[],
-          },
-        ],
-      })),
-    })),
-  };
-}
 
 function validateBrowserReport(
   report: ReturnType<typeof completedBrowserReport>,
-  stage: keyof typeof historicalScenarios | 'live' = 'original',
+  scenarios: ScenarioList | 'live' = browserScenarios,
 ) {
   const browser = gate.jobs.browser!;
   checkRequiredStep(browser, stand);
@@ -201,13 +187,13 @@ function validateBrowserReport(
   expect(workflowValidator, 'The browser job must validate the reported results').not.toBe('');
   const requiredList = /def required_scenarios:\s*\{[^}]+\}/;
   expect(workflowValidator).toMatch(requiredList);
-  // Replay each historical list with the same report predicate used by the live gate.
+  // Replay supplied lists with the same report predicate used by the live gate.
   const validator =
-    stage === 'live'
+    scenarios === 'live'
       ? workflowValidator
       : workflowValidator.replace(
           requiredList,
-          `def required_scenarios: ${JSON.stringify(historicalScenarios[stage])}`,
+          `def required_scenarios: ${JSON.stringify(scenarios)}`,
         );
 
   // Playwright can exit successfully with an incomplete selection. Exercise the shell
@@ -284,8 +270,8 @@ const candidateReport = () => completedBrowserReport(candidateScenarios);
 it('accepts the candidate report with all nineteen required browser scenarios passed once', () => {
   const report = candidateReport();
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(19);
-  expect(validateBrowserReport(report, 'original').status).toBe(1);
-  const result = validateBrowserReport(report, 'candidate');
+  expect(validateBrowserReport(report).status).toBe(1);
+  const result = validateBrowserReport(report, candidateScenarios);
   expect(result.status, result.stderr).toBe(0);
 });
 
@@ -311,15 +297,26 @@ function reviseFirstTest(
 }
 
 const changes = Object.keys(reportChanges) as (keyof typeof reportChanges)[];
-function changeReport(report: BrowserReport, file: string, change: keyof typeof reportChanges) {
+function changeReport(
+  report: BrowserReport,
+  file: string,
+  change: keyof typeof reportChanges,
+  title?: string,
+) {
   const suite = report.suites.find((entry) => entry.file === file)!;
-  suite.specs = reportChanges[change](suite.specs);
+  if (title === undefined) {
+    suite.specs = reportChanges[change](suite.specs);
+  } else {
+    const index = suite.specs.findIndex((spec) => spec.title === title);
+    expect(index, `${file}: ${title}`).toBeGreaterThanOrEqual(0);
+    suite.specs.splice(index, 1, ...reportChanges[change]([suite.specs[index]!]));
+  }
   return report;
 }
 
 it.each(changes)('rejects a candidate report with a %s scenario', (change) => {
   const report = changeReport(candidateReport(), 'initiative-task-links.spec.ts', change);
-  const result = validateBrowserReport(report, 'candidate');
+  const result = validateBrowserReport(report, candidateScenarios);
   expect(result.status, result.stderr).toBe(1);
 });
 
@@ -327,29 +324,51 @@ it('requires all twenty-one browser scenarios to pass on their first attempt', (
   const file = 'kr-values.spec.ts';
   const report = completedBrowserReport(publishedScenarios);
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(21);
-  const result = validateBrowserReport(report, 'published');
+  const result = validateBrowserReport(report, publishedScenarios);
   expect(result.status, result.stderr).toBe(0);
   for (const change of changes) {
     const invalid = changeReport(structuredClone(report), file, change);
-    const result = validateBrowserReport(invalid, 'published');
+    const result = validateBrowserReport(invalid, publishedScenarios);
     expect(result.status, `${change}: ${result.stderr}`).toBe(1);
   }
 });
 
-it('requires all twenty-two browser scenarios including quarter close', () => {
-  const report = completedBrowserReport({
-    ...publishedScenarios,
-    'quarter-review.spec.ts': ['Show recorded facts at quarter close'],
-  });
+it('requires all twenty-two browser scenarios for the first quarter review candidate', () => {
+  const report = completedBrowserReport(firstQuarterScenarios);
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(22);
-  const complete = validateBrowserReport(report, 'live');
+  const complete = validateBrowserReport(report, firstQuarterScenarios);
   expect(complete.status, complete.stderr).toBe(0);
 
   const withoutQuarterClose = validateBrowserReport(
     completedBrowserReport(publishedScenarios),
-    'live',
+    firstQuarterScenarios,
   );
   expect(withoutQuarterClose.status, withoutQuarterClose.stderr).toBe(1);
+});
+
+it('requires all twenty-three browser scenarios to pass on their first attempt at the live gate', () => {
+  const report = completedBrowserReport(finalCandidateScenarios);
+  expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(23);
+  const replay = validateBrowserReport(report, finalCandidateScenarios);
+  expect(replay.status, replay.stderr).toBe(0);
+
+  const live = validateBrowserReport(report, 'live');
+  expect(live.status, live.stderr).toBe(0);
+});
+
+const quarterReviewChanges = quarterReviewTitles.flatMap((title) =>
+  changes.map((change) => ({ title, change })),
+);
+
+it.each(quarterReviewChanges)('rejects a $change report for $title', ({ change, title }) => {
+  const report = changeReport(
+    completedBrowserReport(finalCandidateScenarios),
+    quarterReviewFile,
+    change,
+    title,
+  );
+  const result = validateBrowserReport(report, finalCandidateScenarios);
+  expect(result.status, result.stderr).toBe(1);
 });
 
 it('branch and manual runs cannot publish', () => {
