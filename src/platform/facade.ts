@@ -7,6 +7,7 @@ import {
   isModelVersion,
   isObject,
   isUuid,
+  JOURNAL_ENTRY_PREFIX,
   KR_VALUE_PREFIX,
   MODEL_VERSION,
   RECORD_PREFIXES,
@@ -22,6 +23,7 @@ export interface Facade<ApplyResult = PlanState> {
 
 export interface ReadSnapshot extends PlanState {
   readonly readOnlyReason?: string;
+  readonly journalIncomplete?: true;
 }
 
 export interface PlanHandoff {
@@ -79,7 +81,8 @@ function invalidRecordReason(key: string, raw: string): string | undefined {
   const legacyKey =
     !key.startsWith('initiative:') &&
     !key.startsWith('task-meta:') &&
-    !key.startsWith(KR_VALUE_PREFIX);
+    !key.startsWith(KR_VALUE_PREFIX) &&
+    !key.startsWith(JOURNAL_ENTRY_PREFIX);
   if (record.v !== MODEL_VERSION && !(record.v === 1 && legacyKey)) return unknownVersion;
   return key === WIPE_KEY ? 'Только чтение. Некорректная схема маркера meta:wipe.' : undefined;
 }
@@ -117,6 +120,9 @@ function snapshotFromReads(
   return {
     entries: Object.fromEntries(entries),
     ...(unread.size > 0 && { unreadKeys: [...unread] }),
+    ...([...unread].some((key) => key.startsWith(JOURNAL_ENTRY_PREFIX)) && {
+      journalIncomplete: true,
+    }),
     ...(readOnlyReason && { readOnlyReason }),
   };
 }
@@ -151,31 +157,78 @@ async function readRecord(key: string, listed: boolean): Promise<RecordRead> {
   return record;
 }
 
-export async function readRecords(additionalKeys: readonly string[] = []): Promise<ReadSnapshot> {
+export async function readJournalTarget(
+  key: string,
+  overview: 'listed' | 'unlisted' | 'unavailable',
+): Promise<RecordRead> {
+  const direct = await readRecord(key, false);
+  if (direct.status !== 'absent') return direct;
+
+  const reason = `Только чтение. Не удалось проверить наличие записи ${key}.`;
+  try {
+    const exact = await PluginAPI.listSyncedDataKeys(key);
+    if (overview === 'listed' || exact.includes(key)) return { status: 'unread', reason };
+    return overview === 'unlisted' ? direct : { status: 'unread' };
+  } catch {
+    return { status: 'unread', reason };
+  }
+}
+
+export async function readJournalWipe(): Promise<string | undefined> {
+  const [listed, raw] = await Promise.allSettled([
+    Promise.resolve().then(() => PluginAPI.listSyncedDataKeys(WIPE_KEY)),
+    Promise.resolve().then(() => PluginAPI.loadSyncedData(WIPE_KEY)),
+  ]);
+  if (listed.status !== 'fulfilled' || raw.status !== 'fulfilled') return;
+  if (raw.value === null) return listed.value.includes(WIPE_KEY) ? undefined : 'absent';
+  const marker = decodeRecord(WIPE_KEY, raw.value);
+  return marker.ok ? marker.value.ver : undefined;
+}
+
+export async function readRecords(
+  additionalKeys: readonly string[] = [],
+  { separateWipe = false }: { readonly separateWipe?: boolean } = {},
+): Promise<ReadSnapshot> {
   const missing = missingReadMethods();
   const readOnlyReason = missingMethodsReason(missing);
-  if (readOnlyReason && missing.includes('loadSyncedData')) return { entries: {}, readOnlyReason };
+  if (readOnlyReason && missing.includes('loadSyncedData'))
+    return { entries: {}, readOnlyReason, journalIncomplete: true };
 
-  const collections = missing.includes('listSyncedDataKeys')
-    ? []
-    : await Promise.allSettled(
-        RECORD_PREFIXES.map(async (prefix) => PluginAPI.listSyncedDataKeys(prefix)),
-      );
+  const prefixes = missing.includes('listSyncedDataKeys') ? [] : RECORD_PREFIXES;
+  const collections = await Promise.allSettled(
+    prefixes.map(async (prefix) => PluginAPI.listSyncedDataKeys(prefix)),
+  );
   const listed = new Set<string>();
   const failures: unknown[] = [];
-  for (const collection of collections) {
+  let journalListed = false;
+  for (const [index, collection] of collections.entries()) {
     if (collection.status === 'fulfilled') {
       for (const key of collection.value) listed.add(key);
+      if (prefixes[index] === JOURNAL_ENTRY_PREFIX) journalListed = true;
     } else {
       failures.push(collection.reason);
     }
   }
   // Pending writes may be readable by key before they appear in the collection listing.
-  const keys = [...new Set([...listed, WIPE_KEY, ...additionalKeys.filter(isRecordKey)])];
+  const targets = new Set(additionalKeys.filter(isRecordKey));
+  const keys = new Set([...listed, WIPE_KEY, ...targets]);
+  if (separateWipe) keys.delete(WIPE_KEY);
+  const unlisted = journalListed ? 'unlisted' : 'unavailable';
   const reads = await Promise.all(
-    keys.map(async (key) => [key, await readRecord(key, listed.has(key))] as const),
+    [...keys].map(async (key) => {
+      const seen = listed.has(key);
+      const overview = seen ? 'listed' : unlisted;
+      const record =
+        targets.has(key) && key.startsWith(JOURNAL_ENTRY_PREFIX)
+          ? await readJournalTarget(key, overview)
+          : await readRecord(key, seen);
+      return [key, record] as const;
+    }),
   );
-  const snapshot = snapshotFromReads(reads, readOnlyReason);
+  const snapshot = {
+    ...snapshotFromReads(reads, readOnlyReason),
+    ...(!journalListed && { journalIncomplete: true as const }),
+  };
   if (snapshot.readOnlyReason || failures.length === 0) return snapshot;
   const timedOut = failures.every(
     (error) => error instanceof Error && error.message === 'API call timeout',
