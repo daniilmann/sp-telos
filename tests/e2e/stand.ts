@@ -43,9 +43,8 @@ async function assetPath(variable: string, kind: 'file' | 'directory'): Promise<
   if (!value) throw new Error(`Set ${variable} to the ${kind} for this run`);
   const path = await realpath(value);
   const info = await stat(path);
-  if (kind === 'file' ? !info.isFile() : !info.isDirectory()) {
+  if (kind === 'file' ? !info.isFile() : !info.isDirectory())
     throw new Error(`${variable} must point to a ${kind}`);
-  }
   return path;
 }
 
@@ -146,9 +145,8 @@ async function deleteSyncAccount(account: SyncAccount): Promise<void> {
   const response = await syncRequest(`/api/test/user/${String(account.userId)}`, {
     method: 'DELETE',
   });
-  if (!response.ok && response.status !== 404) {
+  if (!response.ok && response.status !== 404)
     throw new Error(`SuperSync test account cleanup returned HTTP ${String(response.status)}`);
-  }
 }
 
 export interface StandProfile {
@@ -159,12 +157,14 @@ export interface StandProfile {
 
 export interface Stand {
   /** Each call installs the candidate ZIP into a fresh browser profile. */
-  newProfile(): Promise<StandProfile>;
+  newProfile(observeAttempt?: ObserveAttempt): Promise<StandProfile>;
   /** Reopens the plugin in an existing profile, including a replacement page. */
   openPlugin(page: Page): Promise<FrameLocator>;
   /** Configures this profile on the shared test account, including after a fresh start. */
   connectSync(profile: StandProfile): Promise<void>;
 }
+
+type ObserveAttempt = (protocol: 'http' | 'websocket', external: boolean) => void;
 
 export async function openPluginIndex(page: Page, pluginId: string): Promise<FrameLocator> {
   if (page.url().startsWith(WEB_ORIGIN + '/#/plugins/')) {
@@ -249,7 +249,12 @@ async function installPlugin(page: Page, zip: string): Promise<void> {
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
 }
 
-async function newProfile(browser: Browser, zip: string, contexts: BrowserContext[]) {
+async function newProfile(
+  browser: Browser,
+  zip: string,
+  contexts: BrowserContext[],
+  observeAttempt?: ObserveAttempt,
+) {
   const context = await browser.newContext({
     locale: 'en-US',
     serviceWorkers: 'block',
@@ -257,19 +262,15 @@ async function newProfile(browser: Browser, zip: string, contexts: BrowserContex
   });
   contexts.push(context);
   await context.route('**/*', async (route) => {
-    const origin = new URL(route.request().url()).origin;
-    if (origin === WEB_ORIGIN || origin === SYNC_ORIGIN) {
-      await route.continue();
-    } else {
-      await route.abort();
-    }
+    const allowed = [WEB_ORIGIN, SYNC_ORIGIN].includes(new URL(route.request().url()).origin);
+    observeAttempt?.('http', !allowed);
+    return allowed ? route.continue() : route.abort();
   });
   await context.routeWebSocket('**/*', (socket) => {
-    if (new URL(socket.url()).origin === SYNC_WS_ORIGIN) {
-      socket.connectToServer();
-    } else {
-      void socket.close();
-    }
+    const allowed = new URL(socket.url()).origin === SYNC_WS_ORIGIN;
+    observeAttempt?.('websocket', !allowed);
+    if (allowed) socket.connectToServer();
+    else void socket.close();
   });
 
   const page = await context.newPage();
@@ -418,7 +419,7 @@ export const test = base.extend<{ stand: Stand }, { pluginZip: string }>({
     let account: Promise<SyncAccount> | undefined;
     try {
       await provide({
-        newProfile: () => newProfile(browser, pluginZip, contexts),
+        newProfile: (observeAttempt) => newProfile(browser, pluginZip, contexts, observeAttempt),
         openPlugin,
         connectSync: async (profile) => {
           account ??= createSyncAccount();
