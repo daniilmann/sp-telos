@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { historicalScenarios } from './release-gate-scenarios.fixture';
 
 interface Step {
   uses?: string;
@@ -155,43 +156,13 @@ it('ordinary plugin tag requires stand audit and zip before publication', () => 
   }
 });
 
-// Mandatory scenarios from the two suites selected by the release Playwright config.
-const browserScenarios = {
-  'goals.spec.ts': [
-    'owner creates edits and closes the three records',
-    'invalid Objective and KR cannot be saved',
-    'owner revises the KR and sees one previous version',
-    'owner revises a closed KR without changing its closure',
-    'A committed draft survives a journal write failure',
-  ],
-  'save-confirmation.spec.ts': [
-    'server acknowledgement is visible in the form and data arrives on a second client',
-    'offline input survives closing the form and retry obtains a new acknowledgement',
-    'concurrent writes leave one intact value and history',
-    'The version changes between status and value reads',
-    'Import revokes confirmation for identical data',
-    'A newer draft intent arrives during deletion',
-    'A newer draft intent arrives during deletion (the deletion aborts)',
-  ],
-};
+const {
+  original: browserScenarios,
+  candidate: candidateScenarios,
+  published: publishedScenarios,
+} = historicalScenarios;
 
-const linkedBrowserScenarios = {
-  'initiative-task-links.spec.ts': [
-    'Mark a project and reopen the same initiative',
-    'Move a task or change its initiative without rewriting direct KR',
-    'Resolve renamed base objects by their original IDs',
-  ],
-  'initiative-task-sync.spec.ts': [
-    'Resolve either delivery order and return of the original ID',
-    'Converge concurrent changes by whole key',
-    'Confirm on the writer and read independently on a second client',
-  ],
-  'initiative-task-backup.spec.ts': ['Import a full synthetic backup in an isolated profile'],
-};
-
-const candidateScenarios = { ...browserScenarios, ...linkedBrowserScenarios };
-
-function completedBrowserReport(scenarios: Record<string, string[]> = browserScenarios) {
+function completedBrowserReport(scenarios: Record<string, readonly string[]> = browserScenarios) {
   return {
     suites: Object.entries(scenarios).map(([file, titles]) => ({
       title: file,
@@ -215,7 +186,7 @@ function completedBrowserReport(scenarios: Record<string, string[]> = browserSce
 
 function validateBrowserReport(
   report: ReturnType<typeof completedBrowserReport>,
-  stage: 'original' | 'candidate' | 'live' = 'original',
+  stage: keyof typeof historicalScenarios | 'live' = 'original',
 ) {
   const browser = gate.jobs.browser!;
   checkRequiredStep(browser, stand);
@@ -231,13 +202,12 @@ function validateBrowserReport(
   const requiredList = /def required_scenarios:\s*\{[^}]+\}/;
   expect(workflowValidator).toMatch(requiredList);
   // Replay each historical list with the same report predicate used by the live gate.
-  const releaseScenarios = stage === 'original' ? browserScenarios : candidateScenarios;
   const validator =
     stage === 'live'
       ? workflowValidator
       : workflowValidator.replace(
           requiredList,
-          `def required_scenarios: ${JSON.stringify(releaseScenarios)}`,
+          `def required_scenarios: ${JSON.stringify(historicalScenarios[stage])}`,
         );
 
   // Playwright can exit successfully with an incomplete selection. Exercise the shell
@@ -355,21 +325,31 @@ it.each(changes)('rejects a candidate report with a %s scenario', (change) => {
 
 it('requires all twenty-one browser scenarios to pass on their first attempt', () => {
   const file = 'kr-values.spec.ts';
-  const report = completedBrowserReport({
-    ...candidateScenarios,
-    [file]: [
-      'Record measurements and read them on two devices',
-      'Keep a visible measurement unconfirmed when its receipt is unavailable',
-    ],
-  });
+  const report = completedBrowserReport(publishedScenarios);
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(21);
-  const result = validateBrowserReport(report, 'live');
+  const result = validateBrowserReport(report, 'published');
   expect(result.status, result.stderr).toBe(0);
   for (const change of changes) {
     const invalid = changeReport(structuredClone(report), file, change);
-    const result = validateBrowserReport(invalid, 'live');
+    const result = validateBrowserReport(invalid, 'published');
     expect(result.status, `${change}: ${result.stderr}`).toBe(1);
   }
+});
+
+it('requires all twenty-two browser scenarios including quarter close', () => {
+  const report = completedBrowserReport({
+    ...publishedScenarios,
+    'quarter-review.spec.ts': ['Show recorded facts at quarter close'],
+  });
+  expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(22);
+  const complete = validateBrowserReport(report, 'live');
+  expect(complete.status, complete.stderr).toBe(0);
+
+  const withoutQuarterClose = validateBrowserReport(
+    completedBrowserReport(publishedScenarios),
+    'live',
+  );
+  expect(withoutQuarterClose.status, withoutQuarterClose.stderr).toBe(1);
 });
 
 it('branch and manual runs cannot publish', () => {
