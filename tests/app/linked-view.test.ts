@@ -1,228 +1,36 @@
-import { PluginHooks, type PluginHookHandler } from '@super-productivity/plugin-api';
-import type { ComponentProps, VNode } from 'preact';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { App } from '../../src/ui/App';
-import type { Command, CompatibilityQuery } from '../../src/app/commands';
+import { PluginHooks } from '@super-productivity/plugin-api';
+import { expect, it, vi } from 'vitest';
 import { buildPlan } from '../../src/core/plan';
 import { WIPE_KEY } from '../../src/core/records';
-import { createDraftStore } from '../../src/platform/draft-store';
 import { linkedRecordKey } from '../../src/platform/linked-record-keys';
-import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 import {
   baseAppState,
   baseTag,
   baseTask,
   createDeferred,
-  createFakeHost,
   goalWrite,
-  startLinkedHost,
+  manualPlan,
   versionOf,
-  type FakeHost,
 } from '../fakes/fake-facade';
+import {
+  at,
+  chosenPeriod,
+  expectNoWrites,
+  fixture,
+  goal,
+  local,
+  openReview,
+  settle,
+  statement,
+} from '../fakes/linked-view';
+import { reviewChain, reviewEntries, reviewWrite } from '../fakes/quarter-review-data';
 
-type Properties = Record<string, unknown>;
-type Node = VNode<Properties>;
-
-// Capture the iframe's real root component and run its hooks under Vitest's clock.
-// The application components, editor, message bridge and reader are all real.
-const preact = vi.hoisted(() => {
-  let cursor = 0;
-  let effect: (() => (() => void) | undefined) | undefined;
-  const state: unknown[] = [];
-  return {
-    mount: vi.fn<(root: Node) => void>(),
-    hooks: {
-      useState(initial: unknown) {
-        const index = cursor++;
-        if (!(index in state))
-          state[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
-        return [
-          state[index],
-          (value: unknown) => {
-            state[index] =
-              typeof value === 'function'
-                ? (value as (previous: unknown) => unknown)(state[index])
-                : value;
-          },
-        ];
-      },
-      useEffect(callback: () => (() => void) | undefined) {
-        effect ??= callback;
-      },
-    },
-    render() {
-      cursor = 0;
-      const root = this.mount.mock.lastCall![0];
-      return Reflect.apply(root.type as (props: Properties) => Node, undefined, [root.props]);
-    },
-    runEffect: () => effect?.(),
-    reset() {
-      state.length = 0;
-      effect = undefined;
-      this.mount.mockClear();
-    },
-  };
-});
-vi.mock('preact', async (original) => ({
-  ...(await original<typeof import('preact')>()),
-  render: preact.mount,
-}));
-vi.mock('preact/hooks', async (original) => ({
-  ...(await original<typeof import('preact/hooks')>()),
-  ...preact.hooks,
-}));
-
-function elements(value: unknown): Node[] {
-  if (Array.isArray(value)) return value.flatMap(elements);
-  if (typeof value !== 'object' || value === null || !('type' in value)) return [];
-  const item = value as Node;
-  if (typeof item.type === 'function')
-    return elements(Reflect.apply(item.type, undefined, [item.props]));
-  return [item, ...elements(item.props.children)];
-}
-
-function ownText(value: unknown): string {
-  if (typeof value === 'string' || typeof value === 'number') return String(value);
-  return Array.isArray(value) ? value.map(ownText).join('') : '';
-}
-
-const at = Date.UTC(2026, 10, 18, 9);
-const goal = goalWrite(1, 11);
-const statement = 'New local text';
-const local = { at, baseVer: versionOf(goal), fields: { action: 'edit', statement } };
 const goalWithSphere = {
   ...goal,
-  value: JSON.stringify({ ...(JSON.parse(goal.value) as Properties), sphereTagKey: 'tag:team' }),
+  value: JSON.stringify({ ...JSON.parse(goal.value), sphereTagKey: 'tag:team' }),
 };
 const other = goalWrite(2, 12);
-const unknownVersion = JSON.stringify({ ...(JSON.parse(other.value) as Properties), v: 99 });
-const databaseName = 'sp-telos-drafts';
-const settle = () => vi.advanceTimersByTimeAsync(0);
-let cleanup: (() => void) | undefined;
-
-beforeEach(() => {
-  vi.useFakeTimers({ now: at });
-  vi.resetModules();
-  preact.reset();
-});
-afterEach(() => {
-  cleanup?.();
-  cleanup = undefined;
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-});
-
-async function fixture(
-  entries: Record<string, string>,
-  draft?: typeof local,
-  beforeView?: (host: FakeHost) => void,
-) {
-  const host = createFakeHost({ entries });
-  const hooks = new Map<PluginHooks, PluginHookHandler>();
-  const api = {
-    ...host.api,
-    registerHook: vi.fn((hook: PluginHooks, listener: PluginHookHandler) =>
-      hooks.set(hook, listener),
-    ),
-  };
-  await startLinkedHost(host, api);
-  const database = createFakeDraftDatabase();
-  const drafts = createDraftStore(database.factory);
-  const commitInput = async () => {
-    await settle();
-    const pending = database.mutations.filter((tx) => !tx.finished);
-    expect(pending).toHaveLength(1);
-    pending[0]!.succeedRequest();
-    pending[0]!.complete();
-    await settle();
-  };
-  if (draft) {
-    drafts.write(goal.key, draft);
-    await commitInput();
-  }
-  host.api.getAppState.mockResolvedValue(baseAppState({}, { team: baseTag('team', 'Old sphere') }));
-  vi.stubGlobal('indexedDB', database.factory);
-  vi.stubGlobal('document', { getElementById: () => ({}) });
-
-  type Request = { messageId: string; message: CompatibilityQuery | Command };
-  type Reply = { source: object; data: { type: string; messageId: string; result: unknown } };
-  let listener: ((event: Reply) => void) | undefined;
-  let nextReply:
-    | { received: ReturnType<typeof createDeferred>; release: ReturnType<typeof createDeferred> }
-    | undefined;
-  const windowParent = {
-    postMessage: vi.fn(({ messageId, message }: Request) => {
-      const barrier = message.cmd === 'compatibility' ? nextReply : undefined;
-      if (barrier) nextReply = undefined;
-      void host.deliver(message).then(async (result) => {
-        barrier?.received.resolve();
-        await barrier?.release.promise;
-        listener?.({
-          source: windowParent,
-          data: { type: 'PLUGIN_MESSAGE_RESPONSE', messageId, result },
-        });
-      });
-    }),
-  };
-  vi.stubGlobal('window', {
-    parent: windowParent,
-    addEventListener: (_event: string, callback: typeof listener) => {
-      listener = callback;
-    },
-  });
-  beforeView?.(host);
-  await import('../../src/ui');
-  preact.render();
-  const stop = preact.runEffect();
-  cleanup = typeof stop === 'function' ? stop : undefined;
-  const view = () => preact.render().props as unknown as ComponentProps<typeof App>;
-  const tree = () => elements(preact.render());
-  const text = () =>
-    tree()
-      .map(({ props }) => ownText(props.children))
-      .join(' ');
-  const button = (label: string | RegExp) =>
-    tree().find(
-      ({ type, props }) =>
-        type === 'button' &&
-        (typeof label === 'string'
-          ? ownText(props.children) === label
-          : label.test(ownText(props.children))),
-    );
-  const click = (label: string | RegExp) => {
-    const control = button(label);
-    expect(control, `expected a control matching ${String(label)}`).toBeDefined();
-    (control!.props.onClick as () => void)();
-  };
-  const signal = async (hook: PluginHooks) => {
-    const callback = hooks.get(hook);
-    expect(callback, `iframe subscription to ${hook}`).toBeDefined();
-    // Signals have no payload, and their callbacks may start asynchronous rereads.
-    void callback!(undefined);
-    await settle();
-  };
-  const holdCompatibility = () => {
-    nextReply = { received: createDeferred(), release: createDeferred() };
-    return nextReply;
-  };
-  const commands = (command: string) =>
-    host.deliver.mock.calls.filter(([value]) => (value as { cmd?: string }).cmd === command);
-  await vi.waitFor(() => {
-    expect(view().records[goal.key]).toBeDefined();
-  });
-  return {
-    host,
-    view,
-    text,
-    button,
-    click,
-    signal,
-    commitInput,
-    commands,
-    holdCompatibility,
-    disk: (key = goal.key) => database.committedRows(databaseName).get(key),
-  };
-}
+const unknownVersion = JSON.stringify({ ...JSON.parse(other.value), v: 99 });
 
 it.each([PluginHooks.DATA_CHANGED, PluginHooks.PERSISTED_DATA_CHANGED])(
   'Refresh an open form without dropping input after %s',
@@ -407,4 +215,188 @@ it('retries a timed-out initial enumeration and keeps writes disabled until reco
   await settle();
   expect.soft(f.text()).not.toMatch(blocked);
   expect(f.button('Создать')?.props.disabled).toBe(false);
+  expect(
+    f.reads.map(({ keys }) => keys),
+    'initial read and exactly one retry',
+  ).toEqual([[], []]);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.reads).toHaveLength(2);
+});
+
+const chain = reviewChain(goal.key, 20);
+const baseline = chain.fact(30, 'Baseline measurement');
+const updated = chain.fact(31, 'Fact delivered after open');
+const quarterEntries = reviewEntries(goal, chain.objective, chain.kr, baseline);
+const incompatible = /Не удалось проверить совместимость основы/;
+
+it.each(['delayed', 'host error', 'timeout'] as const)(
+  'QF-14 publishes the raw refresh while compatibility is %s',
+  async (mode) => {
+    const f = await fixture(quarterEntries);
+    await openReview(f);
+    expect(f.text()).toContain('Baseline measurement');
+    const index = f.reads.length;
+    const listed = f.listResults.length;
+    const writes = f.stateWrites();
+    const barrier = f.holdCompatibility(
+      mode === 'host error' ? 'Compatibility refused' : undefined,
+    );
+    f.host.receiveSync(updated.key, updated.value);
+    const expected = f.host.committed().entries;
+    await f.signal(PluginHooks.PERSISTED_DATA_CHANGED);
+    await barrier.received.promise;
+    const [raw] = f.reads.slice(index);
+    expect(f.reads.slice(index).map(({ keys }) => keys)).toEqual([[]]);
+    expect((await raw!.transport).entries[updated.key]).toBe(updated.value);
+    expect
+      .soft(f.text(), 'raw fact before compatibility settles')
+      .toContain('Fact delivered after open');
+    expect.soft(raw!.subscriptions(), 'one raw observer and one combined observer').toBe(2);
+    expect(f.listResults).toHaveLength(listed);
+    const rawUpdates = f.stateUpdates().slice(writes);
+    expect.soft(rawUpdates, 'one route update for the raw completion').toHaveLength(1);
+    const afterRaw = f.stateWrites();
+
+    if (mode === 'timeout') {
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(f.listResults).toHaveLength(listed);
+      await vi.advanceTimersByTimeAsync(1);
+    } else {
+      barrier.release.resolve();
+      await settle();
+    }
+    expect(f.listResults).toHaveLength(listed + 1);
+    expect(
+      f.stateUpdates().slice(afterRaw),
+      'combined publication does not notify the quarter route again',
+    ).not.toContain(rawUpdates[0]);
+    expect(f.text()).toContain('Fact delivered after open');
+    expect(f.text()).not.toMatch(/Данные неполны|Не удалось прочитать|ранее получен/i);
+    expect(f.text()).not.toMatch(incompatible);
+    expect(f.text().match(/Fact delivered after open/g)).toHaveLength(1);
+    expect(f.reads).toHaveLength(index + 1);
+
+    if (mode !== 'delayed') {
+      f.click('К списку');
+      expect(f.button('Создать')?.props.disabled).toBe(true);
+      const failure = f.holdCompatibility(
+        mode === 'host error' ? 'Compatibility refused' : undefined,
+      );
+      f.click('Цель 11');
+      await failure.received.promise;
+      if (mode === 'timeout') await vi.advanceTimersByTimeAsync(30_000);
+      else failure.release.resolve();
+      await settle();
+      expect(f.view().view).toMatchObject({ ready: true, readOnly: true });
+      expect(f.text()).toMatch(incompatible);
+      failure.release.resolve();
+    }
+    barrier.release.resolve();
+    expectNoWrites(f, expected);
+  },
+);
+
+it('QF-14 shows the new raw fact while readonly getAllKeys is pending and after it aborts', async () => {
+  const f = await fixture(quarterEntries);
+  await openReview(f);
+  expect(f.text()).toContain('Baseline measurement');
+  const openNames = [...f.database.openNames];
+  expect(openNames).toHaveLength(1);
+  const firstList = f.listResults.length;
+  const index = f.reads.length;
+  const requested = f.database.abortNextReadonlyGetAllKeys();
+  f.host.receiveSync(updated.key, updated.value);
+  const expected = f.host.committed().entries;
+  await f.signal(PluginHooks.PERSISTED_DATA_CHANGED);
+  const abort = await requested;
+  expect(f.listResults).toHaveLength(firstList);
+  expect(f.reads).toHaveLength(index + 1);
+  expect((await f.reads[index]!.transport).entries[updated.key]).toBe(updated.value);
+  expect
+    .soft(f.text(), 'raw fact before DraftStore.list settles')
+    .toContain('Fact delivered after open');
+  abort();
+  await settle();
+  expect(f.listResults.slice(firstList)).toEqual([{ keys: [], failed: true }]);
+  expect(f.database.openNames).toEqual(openNames);
+  expect(f.text()).toContain('Fact delivered after open');
+  expect(f.text()).not.toMatch(/черновик|Данные неполны/i);
+  expectNoWrites(f, expected);
+});
+
+it('QF-14 keeps receipt polling on the combined card path and catalog loads on the raw path', async () => {
+  const f = await fixture(quarterEntries);
+  const draft = {
+    at,
+    baseVer: versionOf(baseline),
+    fields: {
+      action: 'record-kr-value',
+      krKey: chain.kr.key,
+      value: 'Baseline measurement',
+      expectedWipe: 'absent',
+      plan: manualPlan(baseline),
+    },
+  };
+  await f.seedDraft(baseline.key, draft);
+  f.click('Key result 20');
+  await vi.waitFor(() => {
+    expect(f.view().measurementView.ready).toBe(true);
+  });
+
+  const observedPoll = async (next: typeof updated) => {
+    const index = f.reads.length;
+    const barrier = f.holdCompatibility();
+    f.host.receiveSync(next.key, next.value);
+    await vi.waitFor(
+      () => {
+        expect(f.reads).toHaveLength(index + 1);
+      },
+      { timeout: 3_000 },
+    );
+    await barrier.received.promise;
+    expect(f.reads[index]!.keys).toEqual([baseline.key, chain.kr.key]);
+    expect(f.reads[index]!.subscriptions(), 'receipt poll uses only the combined observer').toBe(1);
+    expect((await f.reads[index]!.transport).entries[next.key]).toBe(next.value);
+    return barrier;
+  };
+
+  const firstPoll = await observedPoll(updated);
+  expect(f.host.api.getSyncedDataSaveState).toHaveBeenCalledWith([baseline.key]);
+  expect(f.view().measurementView.measurements.map(({ key }) => key)).toEqual([baseline.key]);
+  expect(f.text()).not.toContain('Fact delivered after open');
+  firstPoll.release.resolve();
+  await settle();
+  expect(f.view().measurementView.measurements.map(({ key }) => key)).toEqual([
+    baseline.key,
+    updated.key,
+  ]);
+  expect(f.text()).toContain('Fact delivered after open');
+
+  const polledOnly = chain.fact(32, 'Old result from receipt poll');
+  const oldPoll = await observedPoll(polledOnly);
+  f.click('К списку');
+  await settle();
+  const afterBack = f.reads.length;
+  expect(f.reads[afterBack - 1]!.keys).toEqual([]);
+  const current = reviewWrite(
+    polledOnly.key,
+    { kind: 'kr-value', krKey: chain.kr.key, value: 'Current catalog fact' },
+    33,
+  );
+  f.host.receiveSync(current.key, current.value);
+  const expected = f.host.committed().entries;
+  await openReview(f);
+  expect(f.reads.slice(afterBack).map(({ keys }) => keys)).toEqual([[]]);
+  expect
+    .soft(f.reads[afterBack]!.subscriptions(), 'catalog load additionally observes the raw result')
+    .toBe(2);
+  const quarter = f.text();
+  expect(quarter).toContain(chosenPeriod);
+  expect(quarter).toContain('Current catalog fact');
+  expect(quarter).not.toContain('Old result from receipt poll');
+  oldPoll.release.resolve();
+  await settle();
+  expect(f.text()).toBe(quarter);
+  expect(f.disk(baseline.key)).toEqual(draft);
+  expectNoWrites(f, expected, 1);
 });
