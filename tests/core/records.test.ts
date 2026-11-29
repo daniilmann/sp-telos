@@ -54,6 +54,74 @@ const records: ReadonlyArray<readonly [string, GoalRecord | { readonly deleted: 
   [krKey, { deleted: true }],
 ];
 
+describe('journal records', () => {
+  const key = 'journal-entry:00000000-0000-4000-8000-000000000010';
+  const entry = {
+    v: 2,
+    ver,
+    at,
+    kind: 'journal-entry',
+    createdAt: at + 1,
+    text: '  Строка 📝\n<b>"test"</b>\\  ',
+  };
+  const tombstone = { v: 2, ver, at, deleted: true };
+
+  it('decodes a standalone v2 entry and preserves the original text', () => {
+    expect(decodeRecord(key, canonicalJson(entry))).toStrictEqual({ ok: true, value: entry });
+  });
+
+  it.each([annualGoalKey, objectiveKey, 'task:Case-é_🚀'])('preserves the link %s', (link) => {
+    const value = { ...entry, link };
+    expect(decodeRecord(key, canonicalJson(value))).toStrictEqual({ ok: true, value });
+  });
+
+  it('decodes a v2 tombstone with only the version envelope', () => {
+    expect(decodeRecord(key, canonicalJson(tombstone))).toStrictEqual({
+      ok: true,
+      value: tombstone,
+    });
+  });
+
+  it.each([1, 3])('reports journal model v%s as unsupported', (v) => {
+    expect(decodeRecord(key, canonicalJson({ ...entry, v }))).toEqual({
+      ok: false,
+      reason: 'unsupported-version',
+    });
+  });
+
+  it.each([
+    ['an unsupported kind', { ...entry, kind: 'note' }],
+    ['an embedded ID', { ...entry, id: key.slice('journal-entry:'.length) }],
+    ['empty text', { ...entry, text: '' }],
+    ['blank text', { ...entry, text: ' \t\n' }],
+    ['a fractional creation time', { ...entry, createdAt: at + 0.5 }],
+    ['a creation time outside the Date range', { ...entry, createdAt: 8_640_000_000_000_001 }],
+    ['a KR link', { ...entry, link: krKey }],
+    ['a malformed goal link', { ...entry, link: 'annual-goal:no-uuid' }],
+    ['a task link with no ID', { ...entry, link: 'task:' }],
+    ['a null link', { ...entry, link: null }],
+    ['multiple links', { ...entry, link: [annualGoalKey, objectiveKey] }],
+    ['a tombstone with private fields', { ...tombstone, createdAt: at, text: entry.text }],
+  ])('rejects %s', (_label, value) => {
+    expect(decodeRecord(key, canonicalJson(value))).toEqual({ ok: false, reason: 'invalid' });
+  });
+
+  it.each([
+    ['exactly 262144 bytes', '', true],
+    ['262145 bytes', 'x', false],
+  ] as const)('validates a linked journal envelope at %s', (_label, suffix, fits) => {
+    const linked = { ...entry, link: 'task:Case-é_🚀' };
+    const padding = 262_144 - Buffer.byteLength(canonicalJson(linked));
+    const text = linked.text + 'я'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
+    const value = { ...linked, text: text + suffix };
+    const raw = canonicalJson(value);
+    expect(Buffer.byteLength(raw)).toBe(262_144 + suffix.length);
+    expect(decodeRecord(key, raw)).toStrictEqual(
+      fits ? { ok: true, value } : { ok: false, reason: 'size' },
+    );
+  });
+});
+
 describe('KR measurement records', () => {
   const key = 'kr-value:00000000-0000-4000-8000-000000000009';
   const record = { v: 2, ver, at, kind: 'kr-value', krKey, value: '0' };
