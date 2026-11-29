@@ -36,8 +36,8 @@ function update(f: ViewFixture, id: number, value: string) {
   f.host.receiveSync(write.key, write.value);
 }
 
-async function selectedReview() {
-  const f = await fixture(initial);
+async function selectedReview(entries = initial) {
+  const f = await fixture(entries);
   await openReview(f, true);
   expectReview(f, 'Baseline row');
   return f;
@@ -48,6 +48,32 @@ function expectReview(f: ViewFixture, row: string) {
   expect(f.text()).toContain(chosenPeriod);
   expect(f.text()).toContain(row);
   expect(f.text()).not.toContain('Other quarter row');
+}
+
+async function openSinglePeriodWithDelayedCompatibility() {
+  const f = await fixture(reviewEntries(goal, q2.objective, q2.kr, baseline));
+  const compatibility = f.holdCompatibility();
+  await openReview(f);
+  await compatibility.received.promise;
+  expect
+    .soft(f.text(), 'the first full read opens the only period before compatibility')
+    .toContain('Baseline row');
+  compatibility.release.resolve();
+  await settle();
+  expectReview(f, 'Baseline row');
+  return f;
+}
+
+function expectUnselectedPeriods(f: ViewFixture, message: string) {
+  expect
+    .soft(
+      {
+        periods: [chosenPeriod, otherPeriod].filter((period) => f.button(period)),
+        hasSelection: f.button('К выбору периода') !== undefined,
+      },
+      message,
+    )
+    .toEqual({ periods: [chosenPeriod, otherPeriod], hasSelection: false });
 }
 
 it('QF-11 accepts the first completed raw read while the newer request is pending', async () => {
@@ -159,7 +185,10 @@ it('QF-11 shows initial refusal, marks stale rows on a newer refusal, and recove
 it.each(staleKind)(
   'QF-11 keeps the catalog visible when an old %s completes after exit',
   async (kind) => {
-    const f = await selectedReview();
+    const f =
+      kind === 'received'
+        ? await openSinglePeriodWithDelayedCompatibility()
+        : await selectedReview();
     const old = await startReviewRead(f, kind);
     const bytes = f.host.committed().entries;
     f.click('К списку');
@@ -224,7 +253,17 @@ it('QF-11 resets the selected quarter on a new wipe marker in the live View', as
   f.host.receiveSync(wipe.key, wipe.value);
   update(f, 43, 'After wipe row');
   const bytes = f.host.committed().entries;
+  const compatibility = f.holdCompatibility();
+  const index = f.reads.length;
   await f.signal(PluginHooks.PERSISTED_DATA_CHANGED);
+  await compatibility.received.promise;
+  expect((await f.reads[index]!.transport).entries[WIPE_KEY]).toBe(wipe.value);
+  expectUnselectedPeriods(
+    f,
+    'the new wipe resets selection and offers periods before compatibility',
+  );
+  compatibility.release.resolve();
+  await settle();
   expect(f.button(chosenPeriod)).toBeDefined();
   expect(f.button(otherPeriod)).toBeDefined();
   expect(f.text()).not.toMatch(/After wipe row|Before wipe row/);
@@ -243,7 +282,8 @@ it('QF-11 resets the selected quarter on a new wipe marker in the live View', as
 it.each(['import', 'profile'] as const)(
   'QF-11 resets selection on %s and blocks late outcomes after the old View unmounts',
   async (kind) => {
-    const f = await selectedReview();
+    const previousPeriod = reviewChain(goal.key, 30, '2026-Q4');
+    const f = await selectedReview({ ...initial, ...reviewEntries(previousPeriod.objective) });
     update(f, 42, 'Unmounted view row');
     const old = await startReviewRead(f);
     const oldFailure = await startReviewRead(f, 'rejected');
@@ -256,7 +296,21 @@ it.each(['import', 'profile'] as const)(
     const bytes = { ...initial, ...reviewEntries(replacement) };
     const next = await remount(f, bytes, kind);
     expect(next.button(quarterTitle)).toBeDefined();
+    const compatibility = next.holdCompatibility();
+    const fresh = next.holdRead();
+    const index = next.reads.length;
     await openReview(next);
+    await compatibility.received.promise;
+    expect(next.text()).toMatch(loading);
+    expect((await next.reads[index]!.transport).entries[replacement.key]).toBe(replacement.value);
+    fresh.resolve();
+    await settle();
+    expectUnselectedPeriods(
+      next,
+      'the new View offers periods from the fresh read before compatibility',
+    );
+    compatibility.release.resolve();
+    await settle();
     expect(next.button(chosenPeriod)).toBeDefined();
     expect(next.button(otherPeriod)).toBeDefined();
     expect(next.text()).not.toMatch(/Unmounted view row|Replacement context row/);
