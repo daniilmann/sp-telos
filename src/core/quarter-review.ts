@@ -32,7 +32,7 @@ export interface QuarterGroups {
   readonly hasDeletedLinks: boolean;
 }
 
-function quarterLabel(raw: string): QuarterLabel {
+export function quarterLabel(raw: string): QuarterLabel {
   const [, year, number] = /^(\d{4})(?:-| +)[Qq]([1-4])$/.exec(raw.trim()) ?? [];
   const roman = ['I', 'II', 'III', 'IV'][Number(number) - 1];
   return year && number && roman

@@ -1,12 +1,13 @@
 import { createRef } from 'preact';
-import type { QuarterGroups, QuarterLabel, QuarterObjective } from '../../core/quarter-review';
+import type { QuarterViewModel } from '../../app/quarter-review';
+import type { QuarterLabel } from '../../core/quarter-review';
 
 export const quarterReviewTitle = 'Факты КР для закрытия квартала';
 
 export interface QuarterReviewProps {
-  readonly groups: QuarterGroups | undefined;
-  readonly selected: QuarterLabel | null;
-  readonly onSelect: (label: QuarterLabel | null) => void;
+  readonly model: QuarterViewModel;
+  readonly hookFailure: string;
+  readonly onSelect: (key: string | null) => void;
   readonly onBack: () => void;
   readonly onClarify: (key: string) => void;
 }
@@ -22,7 +23,7 @@ function PeriodChoices({
   onSelect,
 }: {
   readonly labels: readonly QuarterLabel[];
-  readonly onSelect: (label: QuarterLabel) => void;
+  readonly onSelect: (key: string) => void;
 }) {
   const periods = labels.filter(({ kind }) => kind === 'period');
   const references = labels.filter(({ kind }) => kind === 'reference');
@@ -33,7 +34,7 @@ function PeriodChoices({
         type="button"
         key={label.key}
         onClick={() => {
-          onSelect(label);
+          onSelect(label.key);
         }}
       >
         {label.label}
@@ -56,11 +57,11 @@ function PeriodChoices({
 function ObjectiveFacts({
   item,
   onClarify,
-  complete,
+  stale,
 }: {
-  readonly item: QuarterObjective;
+  readonly item: QuarterViewModel['objectives'][number];
   readonly onClarify: (() => void) | undefined;
-  readonly complete: boolean;
+  readonly stale: boolean;
 }) {
   const id = `${item.key}-review-title`;
   return (
@@ -78,11 +79,12 @@ function ObjectiveFacts({
           Уточнить период
         </button>
       )}
-      {complete && item.keyResults.length === 0 && <p>В текущих данных нет КР.</p>}
-      {item.keyResults.map(({ key, statement, facts }) => (
+      {item.emptyReason === 'partial' && <p>Данных о КР недостаточно.</p>}
+      {item.emptyReason === 'absent' && !stale && <p>В текущих данных нет КР.</p>}
+      {item.keyResults.map(({ key, statement, facts, emptyReason }) => (
         <div class="stack" key={key}>
           <h5>{statement}</h5>
-          {facts.length > 0 ? (
+          {facts.length > 0 && (
             <ul class="list">
               {facts.map(({ key: factKey, value, at }) => (
                 <li key={factKey}>
@@ -93,26 +95,49 @@ function ObjectiveFacts({
                 </li>
               ))}
             </ul>
-          ) : (
-            complete && <p>В текущих данных нет внесённых фактов.</p>
           )}
+          {emptyReason === 'partial' && <p>Данных о фактах недостаточно.</p>}
+          {emptyReason === 'absent' && !stale && <p>В текущих данных нет внесённых фактов.</p>}
         </div>
       ))}
     </section>
   );
 }
 
+function ReviewStatus({ model, hookFailure }: Pick<QuarterReviewProps, 'model' | 'hookFailure'>) {
+  const { phase, incomplete, hasDeletedLinks } = model;
+  return (
+    <>
+      {hookFailure && <p role="status">{hookFailure}</p>}
+      {phase === 'loading' && <p role="status">Загрузка…</p>}
+      {(phase === 'error' || phase === 'stale') && (
+        <p class="callout callout--warning" role="status">
+          Не удалось прочитать данные.
+          {phase === 'stale' && ' Показаны ранее полученные данные.'}
+        </p>
+      )}
+      {incomplete && (
+        <p class="callout callout--warning" role="status">
+          Данные неполны.
+        </p>
+      )}
+      {hasDeletedLinks && <p class="callout callout--warning">Некоторые связи недоступны.</p>}
+    </>
+  );
+}
+
 export function QuarterReview({
-  groups,
-  selected,
+  model,
+  hookFailure,
   onSelect,
   onBack,
   onClarify,
 }: QuarterReviewProps) {
   const heading = createRef<HTMLHeadingElement>();
-  function choose(label: QuarterLabel | null) {
+  const { phase, selectedLabel, selection, labels, emptyReason, incomplete, objectives } = model;
+  function choose(key: string | null) {
     heading.current?.focus();
-    onSelect(label);
+    onSelect(key);
   }
   return (
     <section class="stack" aria-labelledby="quarter-review-title">
@@ -124,9 +149,9 @@ export function QuarterReview({
           К списку
         </button>
       </header>
-      {selected && (
+      {selectedLabel && (
         <header class="page-header">
-          <h3 class="quarter-text">{selected.label}</h3>
+          <h3 class="quarter-text">{selectedLabel.label}</h3>
           <button
             type="button"
             class="btn-text"
@@ -138,42 +163,39 @@ export function QuarterReview({
           </button>
         </header>
       )}
-      {selected?.kind === 'reference' && (
+      {selectedLabel?.kind === 'reference' && (
         <p class="callout callout--warning">
           Эти факты доступны только справочно. Уточните период для закрытия квартала.
         </p>
       )}
-      {groups?.hasUnknownLinks && <p class="callout callout--warning">Данные неполны.</p>}
-      {groups?.hasDeletedLinks && (
-        <p class="callout callout--warning">Некоторые связи недоступны.</p>
+      <ReviewStatus model={model} hookFailure={hookFailure} />
+      {selection === 'unselected' && labels.length > 0 && (
+        <PeriodChoices labels={labels} onSelect={choose} />
       )}
-      {groups ? (
-        <>
-          {!selected && groups.labels.length > 0 && (
-            <PeriodChoices labels={groups.labels} onSelect={choose} />
-          )}
-          {!selected && groups.labels.length === 0 && !groups.hasUnknownLinks && (
-            <p>Нет доступных кварталов.</p>
-          )}
-          {selected && !groups.selectedExists && <p>Выбранный период сейчас недоступен.</p>}
-          {groups.objectives.map((item) => (
-            <ObjectiveFacts
-              key={item.key}
-              item={item}
-              complete={!groups.hasUnknownLinks}
-              onClarify={
-                selected?.kind === 'reference'
-                  ? () => {
-                      onClarify(item.key);
-                    }
-                  : undefined
-              }
-            />
-          ))}
-        </>
-      ) : (
-        <p role="status">Загрузка…</p>
+      {phase === 'ready' && selection === 'unselected' && emptyReason === 'absent' && (
+        <p>Нет доступных кварталов.</p>
       )}
+      {phase === 'ready' && selection === 'unavailable' && (
+        <p>
+          {incomplete
+            ? 'Выбранный период временно недоступен.'
+            : 'Выбранный период сейчас недоступен.'}
+        </p>
+      )}
+      {objectives.map((item) => (
+        <ObjectiveFacts
+          key={item.key}
+          item={item}
+          stale={phase === 'stale'}
+          onClarify={
+            selectedLabel?.kind === 'reference' && phase === 'ready'
+              ? () => {
+                  onClarify(item.key);
+                }
+              : undefined
+          }
+        />
+      ))}
     </section>
   );
 }
