@@ -6,6 +6,7 @@ import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
+import { projectQuarterReview, type QuarterLabel } from './core/quarter-review';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
 import {
@@ -29,12 +30,20 @@ function isRefreshHook(hook: string): hook is RefreshHook {
 
 interface ViewActions {
   readonly load: () => void;
+  readonly openQuarter: () => void;
   readonly open: (key: string) => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+}
+
+interface QuarterRoute {
+  readonly open: boolean;
+  readonly after: number;
+  // Undefined allows the first complete read to offer a single explicit period.
+  readonly selected: QuarterLabel | null | undefined;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -51,6 +60,7 @@ const emptyLinks: LinkedReferences = {
 function View() {
   const [data, setData] = useState<{
     snapshot: ReadSnapshot;
+    stamp: number;
     draftKeys: readonly string[];
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
@@ -63,12 +73,18 @@ function View() {
     measurementView: ReturnType<KrValueEditor['view']>;
   }>();
   const [actions, setActions] = useState<ViewActions>();
+  const [quarter, setQuarter] = useState<QuarterRoute>({
+    open: false,
+    after: 0,
+    selected: undefined,
+  });
 
   useEffect(() => {
     let active = true;
     let readNumber = 0;
     let selection = 0;
     let displayed = 0;
+    let seenWipe: string | undefined;
     let hookFailure = '';
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
@@ -129,7 +145,29 @@ function View() {
       const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
       if (!latest()) return;
       displayed = stamp;
-      setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
+      setData({ snapshot, stamp, draftKeys: listed.keys, measurementDrafts });
+      const wipe = recordAt(snapshot, WIPE_KEY)?.ver;
+      const replaced = wipe !== undefined && wipe !== seenWipe;
+      if (wipe) seenWipe = wipe;
+      setQuarter((route) => {
+        const current = replaced ? { ...route, selected: undefined } : route;
+        if (
+          !current.open ||
+          stamp <= current.after ||
+          current.selected !== undefined ||
+          snapshot.readOnlyReason ||
+          snapshot.unreadKeys?.length
+        ) {
+          return current;
+        }
+        const { labels, hasUnknownLinks } = projectQuarterReview(snapshot.entries, null);
+        if (hasUnknownLinks) return current;
+        const only = labels[0];
+        return {
+          ...current,
+          selected: labels.length === 1 && only?.kind === 'period' ? only : null,
+        };
+      });
       setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : hookFailure);
       void publishReferences(snapshot, listed.keys, latest);
       return { keys: listed.keys, measurementDrafts };
@@ -198,6 +236,12 @@ function View() {
     }
     setActions({
       load: refresh,
+      openQuarter() {
+        if (editor.view().key) return;
+        const after = readNumber;
+        setQuarter((route) => ({ ...route, open: true, after }));
+        refresh();
+      },
       open(key) {
         void openCard(key);
       },
@@ -261,6 +305,23 @@ function View() {
   if (!model || !actions) return <p role="status">{message}</p>;
   const { editor, view, measurements, measurementView } = model;
   const open = actions.open;
+  const quarterView =
+    quarter.open && !view.key
+      ? {
+          groups:
+            data && data.stamp > quarter.after
+              ? projectQuarterReview(data.snapshot.entries, quarter.selected?.key ?? null)
+              : undefined,
+          selected: quarter.selected ?? null,
+          onSelect: (selected: QuarterLabel | null) => {
+            setQuarter((route) => ({ ...route, selected }));
+          },
+          onBack: () => {
+            setQuarter((route) => ({ ...route, open: false }));
+          },
+          onClarify: open,
+        }
+      : undefined;
   return (
     <App
       editor={editor}
@@ -275,6 +336,8 @@ function View() {
       message={message}
       open={open}
       refresh={actions.load}
+      quarter={quarterView}
+      openQuarter={actions.openQuarter}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
       resolveWipe={actions.resolveWipe}

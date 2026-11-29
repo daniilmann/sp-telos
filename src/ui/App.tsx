@@ -7,6 +7,11 @@ import { LinkForm, LinkLists } from './links/LinkForms';
 import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker';
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
+import {
+  QuarterReview,
+  quarterReviewTitle,
+  type QuarterReviewProps,
+} from './reviews/QuarterReview';
 
 interface AppProps {
   readonly editor: GoalEditor;
@@ -19,6 +24,8 @@ interface AppProps {
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly refresh: () => void;
+  readonly quarter: QuarterReviewProps | undefined;
+  readonly openQuarter: () => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
   readonly draftKeys: readonly string[];
@@ -40,6 +47,8 @@ export function App({
   records,
   links,
   refresh,
+  quarter,
+  openQuarter,
   openSource,
   discard,
   draftKeys,
@@ -96,6 +105,8 @@ export function App({
     <GoalForm {...form} records={records} spheres={links.tags} measurements={measurementCard} />
   );
   const selectedForm = kind ? <LinkForm {...form} links={links} /> : goalForm;
+  const review = view.key ? undefined : quarter;
+  const detail = review ? <QuarterReview {...review} /> : selectedForm;
   return (
     <main class="page stack" lang="ru">
       <header class="page-header">
@@ -104,12 +115,19 @@ export function App({
           Обновить
         </button>
       </header>
-      {message && <p role="status">{message}</p>}
-      {readOnly && readOnly !== view.message && <p class="callout callout--warning">{readOnly}</p>}
-      {view.key ? (
-        selectedForm
+      {!review && message && <p role="status">{message}</p>}
+      {!review && readOnly && readOnly !== view.message && (
+        <p class="callout callout--warning">{readOnly}</p>
+      )}
+      {view.key || review ? (
+        detail
       ) : (
         <div class="stack">
+          <div>
+            <button type="button" onClick={openQuarter}>
+              {quarterReviewTitle}
+            </button>
+          </div>
           {Object.entries(kindLabels).map(([kind, label]) => {
             const recordKind = asKind(kind);
             if (!recordKind) return null;
