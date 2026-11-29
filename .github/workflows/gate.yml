@@ -399,6 +399,7 @@ jobs:
                 "initiative-task-backup.spec.ts": [
                   "Import a full synthetic backup in an isolated profile"
                 ],
+                "quarter-review.spec.ts": ["Show recorded facts at quarter close"],
                 "kr-values.spec.ts": [
                   "Record measurements and read them on two devices",
                   "Keep a visible measurement unconfirmed when its receipt is unavailable"
