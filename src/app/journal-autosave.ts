@@ -1,8 +1,10 @@
 import type { ReadSnapshot } from '../platform/facade';
 import type { JournalRejectCode } from './journal-apply';
 import {
+  matchesJournalEffect,
   startJournalTransfer,
   watchJournalReceipt,
+  type JournalEffect,
   type JournalFacade,
   type JournalPlan,
   type JournalTransfer,
@@ -42,7 +44,9 @@ interface Deletion {
 
 export interface JournalSession extends JournalForm {
   due?: number | undefined;
+  preparingDue?: number | undefined;
   lastSent?: number;
+  lastApplied?: JournalEffect;
   preparing?: Promise<void> | undefined;
   attempt?: JournalTransfer | undefined;
   stopReceipt?: (() => void) | undefined;
@@ -50,6 +54,7 @@ export interface JournalSession extends JournalForm {
   manual?: boolean | undefined;
   rejected?: boolean;
   referenceRejected?: boolean;
+  reloadDraft?: boolean;
   delivery: SaveStatus;
 }
 
@@ -105,8 +110,12 @@ export function createJournalAutosave({
     persist(form, forms.edit(form, fields));
     const at = now();
     const next = (form.lastSent ?? -Infinity) + EDIT_INTERVAL_MS;
-    if (fields.text.trim()) form.due ??= next > at ? next : at + EDIT_INTERVAL_MS;
-    else form.due = undefined;
+    if (fields.text.trim()) {
+      form.due ??= form.preparingDue ?? (next > at ? next : at + EDIT_INTERVAL_MS);
+    } else {
+      form.due = undefined;
+      form.preparingDue = undefined;
+    }
     schedule();
   }
 
@@ -150,7 +159,7 @@ export function createJournalAutosave({
       schedule();
       return Promise.resolve();
     }
-    form.due = undefined;
+    takeDue(form);
     form.manual = undefined;
     const pending = prepare(form, explicit, form.deletion)
       .catch(() => {
@@ -158,6 +167,7 @@ export function createJournalAutosave({
       })
       .finally(() => {
         form.preparing = undefined;
+        form.preparingDue = undefined;
         if (!form.attempt) form.deletion = undefined;
         onChange();
         schedule();
@@ -167,8 +177,9 @@ export function createJournalAutosave({
     return pending;
   }
 
-  function alreadyApplied(live: JournalFields | undefined, draft: JournalDraft | undefined) {
-    return live && draft && live.text === draft.fields.text && live.link === draft.fields.link;
+  function takeDue(form: JournalSession) {
+    form.preparingDue = form.due ?? form.preparingDue;
+    form.due = undefined;
   }
 
   async function prepare(form: JournalSession, explicit: boolean, deletion?: Deletion) {
@@ -181,7 +192,8 @@ export function createJournalAutosave({
     }
     const draft = deletion ? undefined : form.draft;
     if (!deletion && !draft) return;
-    if (alreadyApplied(live, draft)) {
+    takeDue(form);
+    if (matchesJournalEffect(form.lastApplied, fresh, draft)) {
       form.message = undefined;
       form.rejected = false;
       form.referenceRejected = false;
@@ -225,7 +237,7 @@ export function createJournalAutosave({
     const issue = forms.observe(form, fresh.state, fresh.wipe);
     if (issue || fresh.availability !== 'ready') {
       form.message = issue ?? (fresh.availability === 'memory' ? memoryOnly : syncPaused);
-      if (!explicit && form.draft) form.due ??= now();
+      if (!explicit && form.draft) form.due ??= form.preparingDue ?? now();
       return false;
     }
     if (form.deletion) return !form.conflict;
@@ -268,12 +280,14 @@ export function createJournalAutosave({
       plan.write,
       {
         accepted: (attempt) => {
-          if (owns(form, attempt))
+          if (owns(form, attempt)) {
+            form.lastApplied = { write: plan.write, wipe: expectedWipe };
             void accepted(form, attempt, plan, sent, deletion).catch(() => {
               if (owns(form, attempt)) form.attempt = undefined;
               form.message = localFailure;
               onChange();
             });
+          }
         },
         rejected: (attempt, code) => {
           if (owns(form, attempt)) rejected(form, code, deletion);
@@ -288,6 +302,7 @@ export function createJournalAutosave({
         },
       },
     );
+    form.preparingDue = undefined;
     form.attempt = transfer;
     form.lastSent = now();
     form.rejected = false;

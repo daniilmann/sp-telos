@@ -1,8 +1,25 @@
-import type { Draft } from './draft-store';
+import type { Draft, DraftTransactionRunner } from './draft-store';
 
+export const STORE_NAME = 'drafts';
+export const FLUSH_TIMEOUT_MS = 5000;
 const BYTE_LIMIT = 1024 * 1024;
 const encoder = new TextEncoder();
 type PutGuard = { claim: () => boolean } | { replace: (stored: unknown) => boolean };
+
+export function transact<T>(
+  transaction: IDBTransaction,
+  start: (store: IDBObjectStore) => () => T,
+) {
+  return new Promise<T>((resolve, reject) => {
+    transaction.onabort = () => {
+      reject(transaction.error ?? new Error('Draft transaction aborted'));
+    };
+    const result = start(transaction.objectStore(STORE_NAME));
+    transaction.oncomplete = () => {
+      resolve(result());
+    };
+  });
+}
 
 function draftBytes(value: unknown): number {
   // The other stored value is the wipe version, a string outside the draft budget.
@@ -39,4 +56,42 @@ export function putDraft(
     }
     transaction.abort();
   };
+}
+
+export function claimDraft(
+  run: DraftTransactionRunner,
+  key: string,
+  draft: Draft,
+  applicable: () => boolean,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let transaction: IDBTransaction | undefined;
+    let expired = false;
+    const finish = (committed: boolean) => {
+      clearTimeout(timer);
+      resolve(committed);
+    };
+    const timer = setTimeout(() => {
+      expired = true;
+      try {
+        transaction?.abort();
+      } catch {
+        // A completed transaction cannot be aborted; leave its source intact.
+      }
+      finish(false);
+    }, FLUSH_TIMEOUT_MS);
+    void run({ kind: 'claim', key }, (opened) => {
+      transaction = opened;
+      if (expired || !applicable()) {
+        opened.abort();
+        return Promise.resolve(false);
+      }
+      return transact(opened, (store) => {
+        putDraft(opened, store, key, draft, { claim: () => !expired && applicable() });
+        return () => true;
+      });
+    }).then(finish, () => {
+      finish(false);
+    });
+  });
 }

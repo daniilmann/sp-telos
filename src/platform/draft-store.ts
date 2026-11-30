@@ -1,11 +1,9 @@
 import { canonicalJson } from '../core/records';
 import type { JournalDraftOperationV1 as DraftOperation } from '@super-productivity/plugin-api';
-import { putDraft } from './draft-store-put';
+import { claimDraft, FLUSH_TIMEOUT_MS, putDraft, STORE_NAME, transact } from './draft-store-put';
 
 const DATABASE_NAME = 'sp-telos-drafts';
-const STORE_NAME = 'drafts';
 const WIPE_VERSION_KEY = 'meta:last-handled-wipe';
-const FLUSH_TIMEOUT_MS = 5000;
 
 export interface Draft {
   readonly fields: Readonly<Record<string, unknown>>;
@@ -32,6 +30,7 @@ export interface DraftStore {
   read(key: string): Promise<DraftRead>;
   list(): Promise<{ readonly keys: readonly string[]; readonly failed: boolean }>;
   write(key: string, draft: Draft): void;
+  abandon(key: string, intentId: string): void;
   remove(key: string): void;
   claim(key: string, draft: Draft): Promise<boolean>;
   markObserved(
@@ -64,6 +63,7 @@ interface Pending {
   readonly condition: Condition | undefined;
   failed: boolean;
   running: boolean;
+  abandoned?: boolean;
 }
 
 type Condition = (Guard<'removed'> | Guard<'updated'>) & {
@@ -124,25 +124,15 @@ function isDraft(value: unknown): value is Draft {
   );
 }
 
-function transact<T>(transaction: IDBTransaction, start: (store: IDBObjectStore) => () => T) {
-  return new Promise<T>((resolve, reject) => {
-    transaction.onabort = () => {
-      reject(transaction.error ?? new Error('Draft transaction aborted'));
-    };
-    const result = start(transaction.objectStore(STORE_NAME));
-    transaction.oncomplete = () => {
-      resolve(result());
-    };
-  });
-}
-
 function mutate(
   transaction: IDBTransaction,
   key: string,
-  { value, condition }: Pending,
+  attempted: Pending,
   applicable: () => boolean,
 ): Promise<boolean> {
   return transact(transaction, (store) => {
+    if (attempted.abandoned) return () => false;
+    const { value, condition } = attempted;
     let applied = false;
     const matches = (stored: unknown) =>
       condition !== undefined &&
@@ -215,16 +205,17 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
   async function persist(key: string, attempted: Pending): Promise<void> {
     attempted.running = true;
     const { condition } = attempted;
-    const applicable = () => pending.get(key) === attempted && condition?.stillCurrent() === true;
+    const applicable = () =>
+      pending.get(key) === attempted && !attempted.abandoned && condition?.stillCurrent() === true;
     try {
       const mutation = condition ? 'update' : 'write';
       const kind = attempted.value === undefined ? 'remove' : mutation;
       const operation: DraftOperation =
         key === WIPE_VERSION_KEY ? { kind: 'wipe-mark', key } : { kind, key };
-      const applied =
-        !condition || applicable()
-          ? await run(operation, (tx) => mutate(tx, key, attempted, applicable))
-          : false;
+      // Even a skipped retry must settle after flush has registered the active promise.
+      const applied = await (!condition || applicable()
+        ? run(operation, (tx) => mutate(tx, key, attempted, applicable))
+        : false);
       if (condition) condition.outcome.state = applied ? condition.success : 'skipped';
     } catch {
       const latest = pending.get(key);
@@ -232,7 +223,7 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
       if (condition && (revoked || latest !== attempted)) {
         condition.outcome.state = 'skipped';
       }
-      if (revoked) pending.delete(key);
+      if (revoked || latest?.abandoned) pending.delete(key);
       else if (latest) {
         latest.running = false;
         latest.failed = true;
@@ -242,8 +233,8 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
     }
 
     const latest = pending.get(key);
-    // Retire only this attempt, whether it committed or was skipped.
-    if (latest === attempted) pending.delete(key);
+    // Retire the completed attempt or an abandoned successor.
+    if (latest === attempted || latest?.abandoned) pending.delete(key);
     else if (latest) {
       latest.failed = false;
       void persist(key, latest);
@@ -297,7 +288,7 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
 
   function visibleIntent(key: string): Pending | undefined {
     const intent = pending.get(key);
-    return intent?.condition?.stillCurrent() === false ? undefined : intent;
+    return intent?.abandoned || intent?.condition?.stillCurrent() === false ? undefined : intent;
   }
 
   function readIntent(intent: Pending | undefined, failed = intent?.failed ?? false): DraftRead {
@@ -340,8 +331,9 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
       const drafts = new Set(
         keys.filter((key): key is string => typeof key === 'string' && key !== WIPE_VERSION_KEY),
       );
-      for (const [key, intent] of pending) {
-        if (key === WIPE_VERSION_KEY || intent.condition?.stillCurrent() === false) continue;
+      for (const key of pending.keys()) {
+        const intent = visibleIntent(key);
+        if (key === WIPE_VERSION_KEY || !intent) continue;
         if (intent.value === undefined) drafts.delete(key);
         else drafts.add(key);
       }
@@ -350,6 +342,18 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
     write(key, draft) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       enqueue(key, structuredClone(draft));
+    },
+    abandon(key, intentId) {
+      const intent = pending.get(key);
+      const value = intent?.value;
+      if (!intent || !isDraft(value) || value.intentId !== intentId) return;
+      // Keep the key occupied until the started transaction settles.
+      if (intent.running) intent.abandoned = true;
+      else {
+        if (intent.condition) intent.condition.outcome.state = 'skipped';
+        pending.delete(key);
+      }
+      checkFlush?.();
     },
     remove(key) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
@@ -396,42 +400,4 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
       enqueue(WIPE_VERSION_KEY, version);
     },
   };
-}
-
-function claimDraft(
-  run: DraftTransactionRunner,
-  key: string,
-  draft: Draft,
-  applicable: () => boolean,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let transaction: IDBTransaction | undefined;
-    let expired = false;
-    const finish = (committed: boolean) => {
-      clearTimeout(timer);
-      resolve(committed);
-    };
-    const timer = setTimeout(() => {
-      expired = true;
-      try {
-        transaction?.abort();
-      } catch {
-        // A completed transaction cannot be aborted; leave its source intact.
-      }
-      finish(false);
-    }, FLUSH_TIMEOUT_MS);
-    void run({ kind: 'claim', key }, (opened) => {
-      transaction = opened;
-      if (expired || !applicable()) {
-        opened.abort();
-        return Promise.resolve(false);
-      }
-      return transact(opened, (store) => {
-        putDraft(opened, store, key, draft, { claim: () => !expired && applicable() });
-        return () => true;
-      });
-    }).then(finish, () => {
-      finish(false);
-    });
-  });
 }

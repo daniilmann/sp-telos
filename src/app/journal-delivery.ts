@@ -5,7 +5,7 @@ import type {
 } from '@super-productivity/plugin-api';
 import type { ReadSnapshot } from '../platform/facade';
 import type { JournalApplyCommand, JournalApplyOutcome, JournalRejectCode } from './journal-apply';
-import type { journalPlan } from './journal-model';
+import { journalLive, type JournalDraft, type journalPlan } from './journal-model';
 import { createSaveStatus, type SaveStatus } from './save-status';
 
 export interface JournalFacade {
@@ -21,6 +21,23 @@ export interface JournalFacade {
 }
 
 export type JournalPlan = ReturnType<typeof journalPlan>;
+
+export interface JournalEffect {
+  readonly write: JournalPlan['write'];
+  readonly wipe: string;
+}
+
+export function matchesJournalEffect(
+  effect: JournalEffect | undefined,
+  { state, wipe }: { readonly state: ReadSnapshot; readonly wipe: string | undefined },
+  draft: JournalDraft | undefined,
+) {
+  if (!effect || !draft || effect.wipe !== wipe) return false;
+  const { key, value } = effect.write;
+  if (state.entries[key] !== value) return false;
+  const live = journalLive(state, key);
+  return live?.text === draft.fields.text && live.link === draft.fields.link;
+}
 
 export function matchesAddress(first: JournalCaptureAddressV1, second: JournalCaptureAddressV1) {
   return (

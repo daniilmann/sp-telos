@@ -131,11 +131,19 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     changed();
     const fresh = await read(target);
     const existing = sessions.get(target);
-    const form = existing ?? {
-      ...(await forms.load(target, fresh.state, fresh.wipe, fresh.availability)),
-      delivery: { state: 'changed' as const },
-    };
+    const loadedDraft =
+      !existing || existing.reloadDraft
+        ? await forms.load(target, fresh.state, fresh.wipe, fresh.availability)
+        : undefined;
     if (isObsolete(requested)) return;
+    const form: JournalSession = existing ?? {
+      ...(loadedDraft ?? forms.blank(target, fresh.wipe)),
+      delivery: { state: 'changed' },
+    };
+    if (existing && loadedDraft) {
+      Object.assign(form, loadedDraft);
+      form.reloadDraft = false;
+    }
     forms.observe(form, fresh.state, fresh.wipe, Boolean(form.attempt));
     select(form);
     await refreshDrafts();
@@ -172,15 +180,18 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     if (leaving) return false;
     leaving = true;
     autosave.pause();
-    let allowed = choice === 'discard';
+    let allowed = choice === 'discard' || form.memory;
     if (!allowed) {
       let settled: JournalDraft | undefined;
       do {
         settled = form.draft;
         allowed = await forms.flush(form, settled);
       } while (form.draft !== settled && selected === form && !closed);
-    } else if (form.memory) {
-      sessions.delete(form.key);
+    } else if (choice === 'discard') {
+      if (form.draft) drafts.abandon(form.key, form.draft.intentId);
+      resetDraft(form);
+      form.reloadDraft = true;
+      listed = { ...listed, rows: listed.rows.filter(({ key }) => key !== form.key) };
     }
     leaving = false;
     if (closed || selected !== form) return false;
@@ -218,6 +229,7 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     form.local = 'idle';
     form.memory = false;
     form.due = undefined;
+    form.preparingDue = undefined;
     form.rejected = false;
     form.manual = undefined;
     form.referenceRejected = false;
@@ -319,13 +331,18 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
       sessions.clear();
     },
     view() {
+      const draftRows = new Map(listed.rows.map((row) => [row.key, row]));
+      for (const session of sessions.values()) {
+        if (session.draft)
+          draftRows.set(session.key, { key: session.key, ...session.draft.fields });
+      }
       const form = selected;
       const conflict = form?.issue ? undefined : form?.conflict;
       const canDelete = form && autosave.canDelete(form);
       return {
         entry: form && viewEntry(form),
         entries,
-        drafts: listed.rows,
+        drafts: [...draftRows.values()],
         local: form?.local ?? ('idle' as const),
         delivery: form?.delivery ?? { state: 'changed' as const },
         delivered: form?.delivered ?? false,
