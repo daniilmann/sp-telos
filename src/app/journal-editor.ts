@@ -190,7 +190,9 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     } else if (choice === 'discard') {
       if (form.draft) drafts.abandon(form.key, form.draft.intentId);
       resetDraft(form);
-      form.reloadDraft = true;
+      // Reopening must not revive preparation waiting on a read or local flush.
+      if (form.preparing && !form.attempt) sessions.delete(form.key);
+      else form.reloadDraft = true;
       listed = { ...listed, rows: listed.rows.filter(({ key }) => key !== form.key) };
     }
     leaving = false;

@@ -4,6 +4,7 @@ import type { JournalAccess } from '../../src/app/journal-model';
 import { EMPTY_STATE } from '../../src/core/plan';
 import { createDraftStore } from '../../src/platform/draft-store';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
+import { createDeferred } from '../fakes/fake-facade';
 import { createJournalHost, journalWriteRecord } from '../fakes/journal-editor-facade';
 
 const at = Date.UTC(2026, 10, 30, 9);
@@ -178,5 +179,52 @@ it('lets a started transaction finish and drops the abandoned successor after a 
   expect(form.view().entry).toMatchObject({ key, text: literal });
   expect(f.database.mutations).toHaveLength(1);
   expect(f.facade.submit).not.toHaveBeenCalled();
+  form.close();
+});
+
+it('cancels delayed autosave preparation when leaving without the draft after a timeout', async () => {
+  const f = fixture();
+  const form = f.editor();
+  await form.open();
+  const key = form.view().entry!.key;
+  const delayedRead = createDeferred();
+  const read = f.facade.read.getMockImplementation()!;
+  f.facade.read.mockImplementationOnce(async (keys) => {
+    const snapshot = await read(keys);
+    await delayedRead.promise;
+    return snapshot;
+  });
+
+  form.input({ text: literal });
+  await tick(2000);
+  expect(f.facade.read).toHaveBeenLastCalledWith([key]);
+  expect(f.database.mutations.filter(({ finished }) => !finished)).toHaveLength(1);
+  const leaving = form.leave();
+  await tick(5000);
+  expect(await leaving).toBe(false);
+  expect(form.view().leaveChoices).toContain('discard');
+  expect(await form.leave('discard')).toBe(true);
+
+  await f.drain();
+  await form.open(key);
+  expect(form.view()).toMatchObject({ entry: { key, text: literal }, local: 'committed' });
+  expect(f.database.mutations).toHaveLength(1);
+  expect(f.facade.submit).not.toHaveBeenCalled();
+
+  delayedRead.resolve();
+  await f.drain();
+  expect({
+    transactions: f.database.mutations.length,
+    transfers: f.facade.submit.mock.calls.length,
+  }).toEqual({ transactions: 1, transfers: 0 });
+
+  const saving = form.save();
+  await f.drain();
+  await saving;
+  await f.drain();
+  expect(f.facade.submit).toHaveBeenCalledOnce();
+  const write = f.facade.submit.mock.calls[0]![0].plan.writes[0]!;
+  expect(write).toMatchObject({ key, base: 'absent' });
+  expect(journalWriteRecord(write)).toMatchObject({ text: literal });
   form.close();
 });
