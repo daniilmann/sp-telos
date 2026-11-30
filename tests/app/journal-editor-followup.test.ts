@@ -228,3 +228,42 @@ it('cancels delayed autosave preparation when leaving without the draft after a 
   expect(journalWriteRecord(write)).toMatchObject({ text: literal });
   form.close();
 });
+
+it('does not send the same applied journal effect again after discarding a timed-out edit', async () => {
+  const f = fixture();
+  const form = f.editor();
+  await form.open();
+  const key = form.view().entry!.key;
+  form.input({ text: literal });
+  await tick(2000);
+  await f.drain();
+  expect(f.facade.submit).toHaveBeenCalledOnce();
+  const applied = f.facade.submit.mock.calls[0]![0].plan.writes[0]!;
+
+  const delayedRead = createDeferred();
+  const read = f.facade.read.getMockImplementation()!;
+  f.facade.read.mockClear().mockImplementationOnce(async (keys) => {
+    const snapshot = await read(keys);
+    await delayedRead.promise;
+    return snapshot;
+  });
+  form.input({ text: 'Вторая правка' });
+  await tick(2000);
+  expect(f.facade.read).toHaveBeenCalledExactlyOnceWith([key]);
+  const leaving = form.leave();
+  await tick(5000);
+  expect(await leaving).toBe(false);
+  expect(await form.leave('discard')).toBe(true);
+  await f.drain();
+
+  await form.open(key);
+  delayedRead.resolve();
+  await f.drain();
+  expect((await read([key])).entries[key]).toBe(applied.value);
+  form.input({ text: literal });
+  await tick(2000);
+  await f.drain();
+  expect(f.facade.submit).toHaveBeenCalledOnce();
+  expect((await read([key])).entries[key]).toBe(applied.value);
+  form.close();
+});

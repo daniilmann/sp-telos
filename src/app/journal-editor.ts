@@ -191,7 +191,13 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
       if (form.draft) drafts.abandon(form.key, form.draft.intentId);
       resetDraft(form);
       // Reopening must not revive preparation waiting on a read or local flush.
-      if (form.preparing && !form.attempt) sessions.delete(form.key);
+      if (form.preparing && !form.attempt)
+        sessions.set(form.key, {
+          ...form,
+          reloadDraft: true,
+          preparing: undefined,
+          deletion: undefined,
+        });
       else form.reloadDraft = true;
       listed = { ...listed, rows: listed.rows.filter(({ key }) => key !== form.key) };
     }
