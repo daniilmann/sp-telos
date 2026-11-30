@@ -1,0 +1,110 @@
+import type {
+  JournalDraftReportV1,
+  JournalProfileBindingV1,
+  JournalViewApiV1,
+} from '@super-productivity/plugin-api';
+import type { JournalAccess } from '../app/journal-model';
+import type { JournalFacade } from '../app/journal-delivery';
+import { createDraftStore, type DraftTransactionRunner } from './draft-store';
+import { readJournalWipe, readRecords } from './facade';
+import { send, sendJournalApply } from './iframe-messaging';
+
+type ViewApi = Partial<JournalViewApiV1>;
+const unavailable = 'Хранилище дневника недоступно.';
+
+export function createJournalHost(api: ViewApi) {
+  let binding: JournalProfileBindingV1 | undefined;
+
+  async function capability() {
+    const result = await api.getJournalProfileCapability?.();
+    if (result?.version !== 1 || result.state !== 'ready') return;
+    binding ??= result.binding;
+    if (result.binding === binding) return result;
+    return undefined;
+  }
+
+  function hasDraftMethods() {
+    return Boolean(
+      api.openJournalDraftConnection &&
+      api.reserveJournalDraftGrant &&
+      api.consumeJournalDraftGrant &&
+      api.releaseJournalDraftGrant &&
+      api.reportJournalDraftGrant,
+    );
+  }
+
+  async function readAccess(): Promise<JournalAccess> {
+    if (!hasDraftMethods()) return 'memory';
+    const admitted = await capability();
+    if (!admitted) return 'memory';
+    return admitted.sync === 'ready' && api.getJournalCaptureState && api.getJournalSaveReceipt
+      ? 'ready'
+      : 'local';
+  }
+
+  async function currentBinding() {
+    const admitted = await capability();
+    if (!admitted) throw new Error(unavailable);
+    return admitted.binding;
+  }
+
+  const runTransaction: DraftTransactionRunner = async (operation, run) => {
+    const admitted = await currentBinding();
+    const connection = await api.openJournalDraftConnection?.(admitted);
+    if (!connection) throw new Error(unavailable);
+    const grant = await api.reserveJournalDraftGrant?.(admitted, connection, operation);
+    if (!grant) throw new Error(unavailable);
+    let transaction: IDBTransaction | null | undefined;
+    try {
+      transaction = api.consumeJournalDraftGrant?.(admitted, grant);
+    } catch (error) {
+      void api.reportJournalDraftGrant?.(admitted, grant, 'open-failed').catch(() => undefined);
+      throw error;
+    }
+    if (!transaction) {
+      await api.releaseJournalDraftGrant?.(admitted, grant);
+      throw new Error(unavailable);
+    }
+    const report = (outcome: JournalDraftReportV1) => {
+      void api.reportJournalDraftGrant?.(admitted, grant, outcome).catch(() => undefined);
+    };
+    transaction.addEventListener(
+      'complete',
+      () => {
+        report('complete');
+      },
+      { once: true },
+    );
+    transaction.addEventListener(
+      'abort',
+      () => {
+        report('abort');
+      },
+      { once: true },
+    );
+    return run(transaction);
+  };
+
+  const facade: JournalFacade = {
+    read: (keys) => readRecords(keys, { separateWipe: true }),
+    readWipe: readJournalWipe,
+    submit: sendJournalApply,
+    async isApplying(requestId) {
+      return (await send({ cmd: 'isApplying', requestId })) === true;
+    },
+    async readCaptureState(address) {
+      const admitted = await currentBinding();
+      const state = await api.getJournalCaptureState?.(admitted, address);
+      if (!state) throw new Error(unavailable);
+      return state;
+    },
+    async readReceipt(address) {
+      const admitted = await currentBinding();
+      const receipt = await api.getJournalSaveReceipt?.(admitted, address);
+      if (!receipt) throw new Error(unavailable);
+      return receipt;
+    },
+  };
+
+  return { facade, drafts: createDraftStore(undefined, runTransaction), readAccess };
+}

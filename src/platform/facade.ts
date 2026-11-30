@@ -312,7 +312,12 @@ export async function removeConfirmedDraft(
       ? 'removed'
       : undefined;
   if (!sameDraft(latest.value, expected)) return undefined;
-  const removal = drafts.removeConfirmed(key, expected, applicable);
+  const removal = drafts.removeConfirmed(
+    key,
+    expected,
+    applicable,
+    expected.intentId !== undefined,
+  );
   if (!removal) return undefined;
   const after = await drafts.flush();
   if (removal.state === 'skipped') return 'skipped';

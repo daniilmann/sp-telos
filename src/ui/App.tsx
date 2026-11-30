@@ -7,6 +7,7 @@ import { LinkForm, LinkLists } from './links/LinkForms';
 import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker';
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
+import type { ComponentChildren } from 'preact';
 
 interface AppProps {
   readonly editor: GoalEditor;
@@ -27,6 +28,9 @@ interface AppProps {
   readonly open: (key: string) => void;
   readonly create: (kind: GoalRecord['kind']) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly showJournal: () => void;
+  readonly showGoals: () => void;
+  readonly journal: ComponentChildren;
 }
 
 export function App({
@@ -48,7 +52,21 @@ export function App({
   open,
   create,
   back,
+  showJournal,
+  showGoals,
+  journal,
 }: Readonly<AppProps>) {
+  if (journal)
+    return (
+      <main class="page stack" lang="ru">
+        <nav aria-label="Разделы Telos">
+          <button type="button" class="btn-text" onClick={showGoals}>
+            Цели и результаты
+          </button>
+        </nav>
+        {journal}
+      </main>
+    );
   const kind = linkedKind(view.key);
   const restoreOptions = kind === 'initiative' ? links.projects : links.tasks;
   const draftActions = {
@@ -98,6 +116,11 @@ export function App({
   const selectedForm = kind ? <LinkForm {...form} links={links} /> : goalForm;
   return (
     <main class="page stack" lang="ru">
+      <nav aria-label="Разделы Telos">
+        <button type="button" class="btn-text" onClick={showJournal}>
+          Дневник
+        </button>
+      </nav>
       <header class="page-header">
         <h1>Цели и результаты</h1>
         <button type="button" class="btn-text" onClick={refresh}>

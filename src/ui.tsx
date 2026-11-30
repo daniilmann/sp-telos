@@ -5,8 +5,11 @@ import { useEffect, useState } from 'preact/hooks';
 import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
+import { createJournalEditor, type JournalViewState } from './app/journal-editor';
+import { journalReferenceOptions } from './app/journal-model';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
+import type { BaseReferences } from './platform/base-references';
 import { createDraftStore } from './platform/draft-store';
 import {
   createHostFacade,
@@ -17,7 +20,9 @@ import {
   type ReadSnapshot,
 } from './platform/facade';
 import { send } from './platform/iframe-messaging';
+import { createJournalHost } from './platform/journal-drafts';
 import { App } from './ui/App';
+import { JournalView } from './ui/journal/JournalView';
 
 type RefreshHook = PluginHooks.DATA_CHANGED | PluginHooks.PERSISTED_DATA_CHANGED;
 
@@ -35,6 +40,9 @@ interface ViewActions {
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly showJournal: () => void;
+  readonly journalBack: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly showGoals: () => void;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -63,6 +71,12 @@ function View() {
     measurementView: ReturnType<KrValueEditor['view']>;
   }>();
   const [actions, setActions] = useState<ViewActions>();
+  const [section, setSection] = useState<'goals' | 'journal'>('goals');
+  const [journalModel, setJournalModel] = useState<{
+    editor: ReturnType<typeof createJournalEditor>;
+    view: JournalViewState;
+  }>();
+  const [journalReferences, setJournalReferences] = useState<BaseReferences>({});
 
   useEffect(() => {
     let active = true;
@@ -70,6 +84,10 @@ function View() {
     let selection = 0;
     let displayed = 0;
     let hookFailure = '';
+    let journalVisible = false;
+    let goToJournal = false;
+    let goToGoals = false;
+    let referenceRead = 0;
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
     const host = createHostFacade();
@@ -110,7 +128,18 @@ function View() {
       onChange: showEditors,
     });
     const measurements = createKrValueEditor({ facade, drafts, now, newId, onChange: showEditors });
+    const journal = createJournalEditor({
+      ...createJournalHost(PluginAPI),
+      now,
+      newId,
+      onChange: showJournalEditor,
+    });
     showEditors();
+    showJournalEditor();
+
+    function showJournalEditor() {
+      if (active) setJournalModel({ editor: journal, view: journal.view() });
+    }
 
     function showEditors() {
       if (active)
@@ -179,7 +208,45 @@ function View() {
     }
 
     function refresh() {
-      if (active) void load();
+      if (!active) return;
+      if (journalVisible) {
+        const requested = ++referenceRead;
+        void journal.refresh();
+        void host.readBaseReferences(['tasks']).then((references) => {
+          if (active && requested === referenceRead) setJournalReferences(references);
+        });
+      } else void load();
+    }
+
+    function enterJournal() {
+      goToJournal = false;
+      journalVisible = true;
+      setSection('journal');
+      refresh();
+    }
+
+    function goalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToJournal = false;
+      measurements.pause();
+      const requested = ++selection;
+      void editor.leave(choice, measurements.view().draftKey).then((left) => {
+        if (!active || selection !== requested) return;
+        if (left) measurements.close();
+        else if (choice === 'stay') measurements.pause(false);
+        if (left && goToJournal) enterJournal();
+        else if (left || choice === 'stay') refresh();
+      });
+    }
+
+    function journalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToGoals = false;
+      void journal.leave(choice).then((left) => {
+        if (!active || !left || !goToGoals) return;
+        goToGoals = false;
+        journalVisible = false;
+        setSection('goals');
+        refresh();
+      });
     }
     async function openCard(key: string, draftKey?: string) {
       const requested = ++selection;
@@ -223,15 +290,18 @@ function View() {
           else if (active) setMessage('Черновик не удалён.');
         });
       },
-      back(choice) {
-        measurements.pause();
-        const requested = ++selection;
-        void editor.leave(choice, measurements.view().draftKey).then((left) => {
-          if (!active || selection !== requested) return;
-          if (left) measurements.close();
-          else if (choice === 'stay') measurements.pause(false);
-          if (left || choice === 'stay') refresh();
-        });
+      back: goalBack,
+      showJournal() {
+        if (!editor.view().key) enterJournal();
+        else {
+          goToJournal = true;
+          goalBack();
+        }
+      },
+      journalBack,
+      showGoals() {
+        goToGoals = true;
+        journalBack();
       },
       resolveWipe(choice) {
         const requested = selection;
@@ -255,6 +325,7 @@ function View() {
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
+      journal.close();
     };
   }, []);
 
@@ -283,6 +354,20 @@ function View() {
         open(`${kind}:${newId()}`);
       }}
       back={actions.back}
+      showJournal={actions.showJournal}
+      showGoals={actions.showGoals}
+      journal={
+        section === 'journal' &&
+        journalModel && (
+          <JournalView
+            editor={journalModel.editor}
+            view={journalModel.view}
+            references={journalReferenceOptions(journalModel.view.snapshot, journalReferences)}
+            refresh={actions.load}
+            leave={actions.journalBack}
+          />
+        )
+      }
     />
   );
 }
