@@ -1,7 +1,29 @@
 import type { GoalRecord } from './goals';
 
-export const MODEL_VERSION = 2;
-export const MAX_RECORD_BYTES = 256 * 1024;
+import {
+  decodeRecordEnvelope,
+  hasOnlyFields,
+  isNonBlank,
+  isObject,
+  isUuid,
+  MODEL_VERSION,
+  type DecodeResult,
+  type Fields,
+  type RecordVersion,
+} from './record-codec';
+
+export {
+  canonicalJson,
+  isModelVersion,
+  isObject,
+  isUuid,
+  MAX_RECORD_BYTES,
+  MODEL_VERSION,
+  recordByteLength,
+  splitRecord,
+} from './record-codec';
+export { decodeAssistantKrRecord } from './assistant-kr-records';
+
 export const KR_VALUE_PREFIX = 'kr-value:';
 export const RECORD_PREFIXES = [
   'annual-goal:',
@@ -13,12 +35,9 @@ export const RECORD_PREFIXES = [
 ] as const;
 export const WIPE_KEY = 'meta:wipe';
 
-const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const goalOutcomes = ['achieved', 'completed', 'cancelled'];
 const krOutcomes = ['achieved', 'not-achieved', 'cancelled'];
-const encoder = new TextEncoder();
 
-type Fields = Record<string, unknown>;
 type GoalKind = GoalRecord['kind'];
 type RecordKind = GoalKind | Initiative['kind'] | TaskMeta['kind'] | KrValue['kind'];
 type Tombstone = { readonly deleted: true };
@@ -57,48 +76,12 @@ export type RecordInput =
 
 type ReadVersion = 1 | typeof MODEL_VERSION;
 
-interface RecordVersion<Version extends ReadVersion = ReadVersion> {
-  readonly v: Version;
-  readonly ver: string;
-  readonly at: number;
-}
-
-export type StoredGoalRecord = RecordVersion | (RecordVersion & (GoalRecord | Tombstone));
+export type StoredGoalRecord =
+  | RecordVersion<ReadVersion>
+  | (RecordVersion<ReadVersion> & (GoalRecord | Tombstone));
 export type StoredRecord =
   | StoredGoalRecord
   | (RecordVersion<typeof MODEL_VERSION> & (Initiative | TaskMeta | KrValue));
-type DecodeFailure = 'invalid' | 'size' | 'unsupported-version';
-
-type DecodeResult =
-  | { readonly ok: true; readonly value: StoredRecord }
-  | { readonly ok: false; readonly reason: DecodeFailure };
-
-export function isUuid(value: unknown): value is string {
-  return typeof value === 'string' && uuid.test(value);
-}
-
-export function isObject(value: unknown): value is Fields {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function isModelVersion(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
-
-export function recordByteLength(value: string): number {
-  return encoder.encode(value).byteLength;
-}
-
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, field: unknown) => {
-    if (!isObject(field)) return field;
-    return Object.fromEntries(
-      Object.keys(field)
-        .sort((first, second) => (first < second ? -1 : Number(first > second)))
-        .map((key) => [key, field[key]]),
-    );
-  });
-}
 
 function kindForKey(key: string): RecordKind | undefined {
   const [kind, id, extra] = key.split(':');
@@ -123,14 +106,6 @@ export function isRecordKeyOfKind(value: unknown, kind: RecordKind): value is st
 export function isBaseKey(value: unknown, kind: 'project' | 'task' | 'tag'): value is string {
   const prefix = `${kind}:`;
   return typeof value === 'string' && value.startsWith(prefix) && value.length > prefix.length;
-}
-
-function hasOnlyFields(record: Fields, allowed: readonly string[]): boolean {
-  return Object.keys(record).every((key) => allowed.includes(key));
-}
-
-function isNonBlank(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function isLifecycleRecord(
@@ -242,7 +217,7 @@ function isKrValue(record: Fields): record is Fields & KrValue {
 
 function decodeBody(
   kind: RecordKind | undefined,
-  version: RecordVersion,
+  version: RecordVersion<ReadVersion>,
   record: Fields,
 ): StoredRecord | undefined {
   if (kind === undefined) return hasOnlyFields(record, []) ? version : undefined;
@@ -261,44 +236,14 @@ function decodeBody(
   return isGoalRecord(record, kind, version.v) ? { ...version, ...record } : undefined;
 }
 
-type VersionFields = { readonly v?: unknown; readonly ver?: unknown; readonly at?: unknown };
-// Distribute the omission so it preserves the active/closed variants of a record.
-type RecordFields<Value> = Value extends object ? Omit<Value, keyof VersionFields> : never;
-
-export function splitRecord<Value extends object>({
-  v,
-  ver,
-  at,
-  ...record
-}: Value & VersionFields) {
-  return { v, ver, at, record: record as RecordFields<Value> };
-}
-
-export function decodeRecord(key: string, value: string): DecodeResult {
-  if (typeof key !== 'string' || typeof value !== 'string') return { ok: false, reason: 'invalid' };
+export function decodeRecord(key: string, value: string): DecodeResult<StoredRecord> {
+  if (typeof key !== 'string') return { ok: false, reason: 'invalid' };
   const kind = kindForKey(key);
   if (kind === undefined && key !== WIPE_KEY) return { ok: false, reason: 'invalid' };
-  if (recordByteLength(value) > MAX_RECORD_BYTES) return { ok: false, reason: 'size' };
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (!isObject(parsed)) return { ok: false, reason: 'invalid' };
-  const { v, ver, at, record } = splitRecord(parsed);
-  if (!isModelVersion(v)) return { ok: false, reason: 'invalid' };
-  if (v !== 1 && v !== MODEL_VERSION) return { ok: false, reason: 'unsupported-version' };
-  if (
-    !isUuid(ver) ||
-    typeof at !== 'number' ||
-    !Number.isSafeInteger(at) ||
-    Number.isNaN(new Date(at).getTime())
-  ) {
-    return { ok: false, reason: 'invalid' };
-  }
-
-  const decoded = decodeBody(kind, { v, ver, at }, record);
+  const envelope = decodeRecordEnvelope(value, [1, MODEL_VERSION] as const);
+  if (!envelope.ok) return envelope;
+  const { version, record } = envelope.value;
+  const decoded = decodeBody(kind, version, record);
   return decoded ? { ok: true, value: decoded } : { ok: false, reason: 'invalid' };
 }
