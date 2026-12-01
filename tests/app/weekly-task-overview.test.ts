@@ -57,7 +57,13 @@ type OverviewApi = {
     publish: (view: Overview) => void;
     drafts: Pick<
       WeeklyDraftStore,
-      'read' | 'write' | 'markObserved' | 'remove' | 'removeConfirmed' | 'prepareWeeklyRemoval'
+      | 'list'
+      | 'read'
+      | 'write'
+      | 'markObserved'
+      | 'remove'
+      | 'removeConfirmed'
+      | 'prepareWeeklyRemoval'
     >;
     submit: () => Promise<never>;
     reconcile: () => Promise<never>;
