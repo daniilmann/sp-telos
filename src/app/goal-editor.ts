@@ -48,7 +48,7 @@ export function createGoalEditor({
   let submission: Submission | undefined;
   let handoffVer: string | undefined;
   let confirmation: DraftConfirmation | undefined;
-  let confirmedInput: Pick<EditorView, 'intent' | 'baseVer'> | undefined;
+  let confirmedInput: EditorView | undefined;
   const removeWithProof = createDraftRemoval(drafts);
   let scheduledSave:
     | { readonly timer: ReturnType<typeof setTimeout>; readonly cancel: () => void }
@@ -93,8 +93,8 @@ export function createGoalEditor({
     onChange?.();
   }
 
-  const currentDraft = () =>
-    editorDraft(view, confirmedInput?.intent ?? view.intent, now(), handoffVer);
+  const currentDraft = (input = confirmedInput ?? view) =>
+    editorDraft(input, input.intent, now(), handoffVer);
 
   function storeDraft(): void {
     drafts.write(view.key, currentDraft());
@@ -107,8 +107,8 @@ export function createGoalEditor({
       confirmation === proof &&
       submission === proof.sent &&
       generation === proof.sent.generation &&
-      !view.readOnly &&
-      !view.wipe &&
+      view.baseVer === proof.draft.baseVer &&
+      !(view.readOnly || view.wipe) &&
       sameDraft(currentDraft(), proof.draft);
     const result = await removeWithProof(proof, applicable);
     if (!result || !applicable()) return;
