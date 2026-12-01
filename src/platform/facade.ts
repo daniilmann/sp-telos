@@ -1,3 +1,4 @@
+import { draftWipeFor } from './draft-wipe';
 import { sameDraft, type Draft, type DraftStore } from './draft-store';
 import type { SaveState } from '@super-productivity/plugin-api';
 import type { ApplyOptions } from '../app/commands';
@@ -281,14 +282,12 @@ export async function handleDraftWipe(
   discard: boolean,
   isCurrent: () => boolean,
 ) {
-  const listed = await drafts.list();
   if (!isCurrent()) return undefined;
-  if (listed.failed) return false;
-  if (discard) {
-    for (const key of listed.keys) drafts.remove(key);
-  }
-  drafts.writeWipeVersion(ver);
-  return (await drafts.flush()).ok;
+  const controller = draftWipeFor(drafts);
+  const question = controller.view();
+  if (question.phase !== 'question' || question.ver !== ver) return false;
+  await controller.answer(discard ? 'delete' : 'keep', question);
+  return controller.handled(ver);
 }
 
 export async function removeConfirmedDraft(

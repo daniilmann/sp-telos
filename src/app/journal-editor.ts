@@ -1,6 +1,7 @@
+import { matchesWipeDraft } from './draft-wipe';
 import { EMPTY_STATE } from '../core/plan';
 import { isRecordKeyOfKind, JOURNAL_ENTRY_PREFIX } from '../core/records';
-import type { DraftStore } from '../platform/draft-store';
+import type { Draft, DraftStore } from '../platform/draft-store';
 import type { ReadSnapshot } from '../platform/facade';
 import type { LeaveChoice } from './commands';
 import { createJournalAutosave, type JournalSession, type JournalRead } from './journal-autosave';
@@ -25,9 +26,18 @@ interface Options {
   readonly newId: () => string;
   readonly onChange?: () => void;
   readonly readAccess?: () => Promise<JournalAccess>;
+  readonly wipeBlocks?: (expected: string | undefined) => boolean;
 }
 
-export function createJournalEditor({ facade, drafts, now, newId, readAccess, onChange }: Options) {
+export function createJournalEditor({
+  facade,
+  drafts,
+  now,
+  newId,
+  readAccess,
+  wipeBlocks,
+  onChange,
+}: Options) {
   const sessions = new Map<string, JournalSession>();
   const forms = createJournalForms(drafts, facade, now, newId);
   let snapshot: ReadSnapshot = EMPTY_STATE;
@@ -55,7 +65,7 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     access: () => access,
     selected: () => selected,
     owns: (form) => !closed && sessions.get(form.key) === form,
-    mayPrepare: (form) => !closed && !leaving && selected === form,
+    mayPrepare: (form) => !closed && !leaving && selected === form && !wipeBlocks?.(form.wipe),
     paused: () => leaving || exitPrompt,
     onChange: changed,
     refresh,
@@ -84,6 +94,12 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
       displayed = stamp;
       snapshot = state;
       entries = journalRowsFrom(state);
+      if (latestWipe !== wipe) {
+        for (const form of sessions.values()) {
+          form.manual = form.due = form.preparingDue = undefined;
+          if (!form.attempt && !form.preparing) form.deletion = undefined;
+        }
+      }
       latestWipe = wipe;
       access = availability;
       loaded = true;
@@ -265,10 +281,10 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
   async function applyConflictChoice(choice: 'saved' | 'apply' | 'restore') {
     const form = selected;
     const draft = form?.draft;
-    if (!form || !draft || form.attempt) return;
+    if (!form || !draft || form.attempt || wipeBlocks?.(form.wipe)) return;
     const fresh = await read(form.key);
     const applicable = () => !closed && selected === form && form.draft === draft;
-    if (!applicable()) return;
+    if (!applicable() || wipeBlocks?.(fresh.wipe)) return;
     if (forms.observe(form, fresh.state, fresh.wipe) || !form.conflict) return;
     if (choice === 'saved') {
       if (form.conflict === 'changed') await discard(form.key);
@@ -321,6 +337,7 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
   return {
     open,
     refresh,
+    refreshDrafts,
     input: autosave.input,
     save: autosave.save,
     retry: autosave.save,
@@ -329,6 +346,27 @@ export function createJournalEditor({ facade, drafts, now, newId, readAccess, on
     resolveConflict,
     removeEntry: autosave.removeEntry,
     saveWithoutNewLink: autosave.saveWithoutNewLink,
+    protectsDraft(key: string) {
+      const session = sessions.get(key);
+      return Boolean(session?.draft && (session.memory || session.local === 'failed'));
+    },
+    forgetWipedDraft(key: string, removed: Draft) {
+      listed = { ...listed, rows: listed.rows.filter((row) => row.key !== key) };
+      ++draftRead;
+      const session = sessions.get(key);
+      if (session?.draft && matchesWipeDraft(session.draft, removed)) {
+        session.draft = undefined;
+        session.due = undefined;
+        session.preparingDue = undefined;
+        session.local = 'idle';
+        if (!session.attempt && !session.preparing) {
+          autosave.stopReceipt(session);
+          sessions.delete(key);
+          if (selected === session) selected = undefined;
+        }
+      }
+      changed();
+    },
     close() {
       closed = true;
       autosave.pause();

@@ -16,7 +16,7 @@ interface AppProps {
   readonly measurementView: ReturnType<KrValueEditor['view']>;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly wipeQuestion?: ComponentChildren;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly refresh: () => void;
@@ -40,7 +40,7 @@ export function App({
   measurementView,
   measurementDrafts,
   openMeasurement,
-  resolveWipe,
+  wipeQuestion,
   records,
   links,
   refresh,
@@ -64,6 +64,7 @@ export function App({
             Цели и результаты
           </button>
         </nav>
+        {wipeQuestion}
         {journal}
       </main>
     );
@@ -75,7 +76,6 @@ export function App({
     retryDraft: () => void editor.retryDraftRemoval(),
     resolveDraft: (choice: Parameters<GoalEditor['resolveDraft']>[0], target?: string) =>
       void editor.resolveDraft(choice, target),
-    resolveWipe,
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
@@ -127,6 +127,7 @@ export function App({
           Обновить
         </button>
       </header>
+      {wipeQuestion}
       {message && <p role="status">{message}</p>}
       {readOnly && readOnly !== view.message && <p class="callout callout--warning">{readOnly}</p>}
       {view.key ? (
@@ -246,13 +247,11 @@ const leaveLabels = {
 function DraftActions({
   view,
   retryDraft,
-  resolveWipe,
   resolveDraft,
   moveOptions,
   back,
 }: Readonly<Pick<FormProps, 'view' | 'back'>> & {
   readonly retryDraft: () => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly resolveDraft: (
     choice: Parameters<GoalEditor['resolveDraft']>[0],
     target?: string,
@@ -283,34 +282,6 @@ function DraftActions({
               {leaveLabels[choice]}
             </button>
           ))}
-        </div>
-      )}
-      {wipe && (
-        <div class="callout callout--warning">
-          <p>
-            Все данные удалены на другом устройстве. Черновиков на этом устройстве: {wipe.count}.
-          </p>
-          <div class="row">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('keep');
-              }}
-            >
-              Оставить
-            </button>
-            <button
-              type="button"
-              class="btn-danger"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('discard');
-              }}
-            >
-              Удалить черновики
-            </button>
-          </div>
         </div>
       )}
       {draftChoices && !wipe && (

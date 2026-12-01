@@ -3,17 +3,20 @@ import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { goalRecords, recordAt } from './app/commands';
+import type { DraftWipeChoice, DraftWipeView } from './app/draft-wipe';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createJournalEditor, type JournalViewState } from './app/journal-editor';
 import { journalReferenceOptions } from './app/journal-model';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
-import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
+import { isRecordKeyOfKind, JOURNAL_ENTRY_PREFIX, WIPE_KEY } from './core/records';
 import type { BaseReferences } from './platform/base-references';
+import { draftWipeFor } from './platform/draft-wipe';
 import { createDraftStore } from './platform/draft-store';
 import {
   createHostFacade,
   enumerationTimeout,
+  readJournalWipe,
   newId,
   now,
   type EditorFacade,
@@ -22,6 +25,7 @@ import {
 import { send } from './platform/iframe-messaging';
 import { createJournalHost } from './platform/journal-drafts';
 import { App } from './ui/App';
+import { DraftWipeQuestion } from './ui/DraftWipeQuestion';
 import { JournalView } from './ui/journal/JournalView';
 
 type RefreshHook = PluginHooks.DATA_CHANGED | PluginHooks.PERSISTED_DATA_CHANGED;
@@ -39,7 +43,8 @@ interface ViewActions {
   readonly discard: (key: string) => void;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly answerWipe: (choice: DraftWipeChoice, question: DraftWipeView) => void;
+  readonly retryWipe: () => void;
   readonly showJournal: () => void;
   readonly journalBack: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly showGoals: () => void;
@@ -77,9 +82,11 @@ function View() {
     view: JournalViewState;
   }>();
   const [journalReferences, setJournalReferences] = useState<BaseReferences>({});
+  const [wipeState, setWipeState] = useState<{ view: DraftWipeView; keys: readonly string[] }>();
 
   useEffect(() => {
     let active = true;
+    const viewActive = () => active;
     let readNumber = 0;
     let selection = 0;
     let displayed = 0;
@@ -89,7 +96,42 @@ function View() {
     let goToGoals = false;
     let referenceRead = 0;
     const stamps = new WeakMap<ReadSnapshot, number>();
-    const drafts = createDraftStore();
+    let wipeRead = 0;
+    let observedWipeRead = 0;
+    let observedWipe: string | undefined;
+    const journalHost = createJournalHost(PluginAPI);
+    const drafts = journalHost.hasProfileApi ? journalHost.drafts : createDraftStore();
+    const wipe = draftWipeFor(drafts, {
+      observedByView: true,
+      active: viewActive,
+      include: (key) => journalHost.hasProfileApi || !key.startsWith(JOURNAL_ENTRY_PREFIX),
+      protectedKey: (key) => journal.protectsDraft(key),
+      onChange() {
+        if (active) setWipeState({ view: wipe.view(), keys: wipe.keys() });
+      },
+      onRemoved(key, draft) {
+        if (!active) return;
+        journal.forgetWipedDraft(key, draft);
+        editor.forgetWipedDraft(key);
+        const measurement = measurements.view();
+        if (measurement.draftKey === key) void measurements.open(measurement.key);
+      },
+    });
+
+    async function observeWipe(stamp: number, version: string | undefined) {
+      if (active && stamp >= observedWipeRead) {
+        observedWipeRead = stamp;
+        observedWipe = version;
+        await wipe.observe(version ?? '');
+      }
+    }
+
+    async function readWipe() {
+      const stamp = ++wipeRead;
+      const version = await readJournalWipe();
+      await observeWipe(stamp, version);
+      return version;
+    }
     const host = createHostFacade();
     const facade: EditorFacade = {
       ...host,
@@ -97,6 +139,7 @@ function View() {
         send({ cmd: 'apply', plan }, onIncomplete ? { onIncomplete } : undefined),
       async read(keys?: readonly string[]) {
         const stamp = ++readNumber;
+        const wipeStamp = ++wipeRead;
         const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
         const compatibility = send({ cmd: 'compatibility' }).then(
           (reason) => {
@@ -112,6 +155,7 @@ function View() {
           reason;
         const snapshot = readOnlyReason ? { ...result, readOnlyReason } : result;
         stamps.set(snapshot, stamp);
+        await observeWipe(wipeStamp, recordAt(result, WIPE_KEY)?.ver);
         return snapshot;
       },
     };
@@ -129,7 +173,9 @@ function View() {
     });
     const measurements = createKrValueEditor({ facade, drafts, now, newId, onChange: showEditors });
     const journal = createJournalEditor({
-      ...createJournalHost(PluginAPI),
+      ...journalHost,
+      facade: { ...journalHost.facade, readWipe },
+      wipeBlocks: (expected) => expected !== observedWipe || wipe.view().phase !== 'idle',
       now,
       newId,
       onChange: showJournalEditor,
@@ -161,7 +207,7 @@ function View() {
       setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
       setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : hookFailure);
       void publishReferences(snapshot, listed.keys, latest);
-      return { keys: listed.keys, measurementDrafts };
+      return true;
     }
 
     async function publishReferences(
@@ -193,15 +239,6 @@ function View() {
           updateMeasurements(result),
         ]);
         if (initial && listed && result.readOnlyReason === enumerationTimeout) void load();
-        const wipe = recordAt(result, WIPE_KEY)?.ver;
-        if (initial && listed?.keys[0] && wipe) {
-          const handled = await drafts.readWipeVersion().catch(() => undefined);
-          if (active && !editor.view().key && wipe !== handled) {
-            const first = listed.keys[0];
-            const measurement = listed.measurementDrafts.find(({ key }) => key === first);
-            await openCard(measurement?.krKey ?? first, measurement?.key);
-          }
-        }
       } catch {
         if (active) setMessage('Не удалось прочитать данные.');
       }
@@ -216,6 +253,15 @@ function View() {
           if (active && requested === referenceRead) setJournalReferences(references);
         });
       } else void load();
+    }
+
+    async function respondToWipe(action: () => Promise<void>) {
+      await readWipe();
+      if (!active) return;
+      await action();
+      if (!viewActive()) return;
+      if (journalVisible) void journal.refreshDrafts();
+      else refresh();
     }
 
     function enterJournal() {
@@ -303,16 +349,11 @@ function View() {
         goToGoals = true;
         journalBack();
       },
-      resolveWipe(choice) {
-        const requested = selection;
-        const { key } = measurements.view();
-        measurements.pause();
-        void editor.resolveWipe(choice).then(async () => {
-          if (!active || selection !== requested) return;
-          if (key && choice === 'discard' && !editor.view().wipe) await measurements.open(key);
-          else measurements.pause(false);
-          refresh();
-        });
+      answerWipe(choice, question) {
+        void respondToWipe(() => wipe.answer(choice, question));
+      },
+      retryWipe() {
+        void respondToWipe(() => wipe.retry());
       },
     });
     void load(true);
@@ -348,7 +389,11 @@ function View() {
       refresh={actions.load}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
-      resolveWipe={actions.resolveWipe}
+      wipeQuestion={
+        wipeState && (
+          <DraftWipeQuestion {...wipeState} answer={actions.answerWipe} retry={actions.retryWipe} />
+        )
+      }
       discard={actions.discard}
       create={(kind) => {
         open(`${kind}:${newId()}`);

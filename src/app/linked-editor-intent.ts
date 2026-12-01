@@ -1,3 +1,4 @@
+import { pendingDraftWipe } from '../platform/draft-wipe';
 import { isBaseKey, WIPE_KEY } from '../core/records';
 import type { PlanState } from '../core/plan';
 import { removeConfirmedDraft, type ReadSnapshot } from '../platform/facade';
@@ -220,11 +221,7 @@ export async function pendingWipe(
 ): Promise<EditorView['wipe']> {
   const ver = recordAt(state, WIPE_KEY)?.ver;
   if (!ver) return undefined;
-  const [listed, handled] = await Promise.all([
-    drafts.list(),
-    drafts.readWipeVersion().catch(() => undefined),
-  ]);
-  return ver !== handled && listed.keys.length ? { ver, count: listed.keys.length } : undefined;
+  return pendingDraftWipe(drafts, ver);
 }
 
 export function createEditorReads(
@@ -236,19 +233,6 @@ export function createEditorReads(
   let accepted = 0;
   let opening: Promise<DraftRead> | undefined;
   let draftCollision: string | undefined;
-  let handledWipe: { readonly ver: string; readonly through: number } | undefined;
-
-  function applyCurrent(
-    number: number,
-    patch: Partial<EditorView>,
-    opened?: Awaited<ReturnType<typeof readEditor>>,
-  ) {
-    const alreadyHandled =
-      handledWipe && number <= handledWipe.through && patch.wipe?.ver === handledWipe.ver;
-    const wipe = alreadyHandled ? undefined : patch.wipe;
-    apply({ ...patch, wipe }, opened);
-  }
-
   return {
     open(key: string) {
       opening = drafts.read(key);
@@ -256,9 +240,6 @@ export function createEditorReads(
     },
     invalidate() {
       accepted = ++issued;
-    },
-    handledWipe(ver: string) {
-      handledWipe = { ver, through: issued };
     },
     begin() {
       const {
@@ -280,14 +261,13 @@ export function createEditorReads(
           if (!current() || accepted !== number) return;
           opening = undefined;
           draftCollision = opened.draftCollision;
-          applyCurrent(number, opened.view, opened);
+          apply(opened.view, opened);
           return;
         }
         const read = await checkedEditorRead(drafts, snapshot, key, source);
         if (!current() || accepted !== number) return;
         const { view, dirty } = currentForm();
-        applyCurrent(
-          number,
+        apply(
           refreshedView(
             view,
             { ...read, readOnlyReason: read.readOnlyReason ?? draftCollision },

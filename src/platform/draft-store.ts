@@ -2,8 +2,13 @@ import { canonicalJson } from '../core/records';
 import type { JournalDraftOperationV1 as DraftOperation } from '@super-productivity/plugin-api';
 import { claimDraft, FLUSH_TIMEOUT_MS, putDraft, STORE_NAME, transact } from './draft-store-put';
 
+import {
+  createDraftWipeTransactions,
+  WIPE_VERSION_KEY,
+  type DraftWipeTransactions,
+} from './draft-wipe';
+
 const DATABASE_NAME = 'sp-telos-drafts';
-const WIPE_VERSION_KEY = 'meta:last-handled-wipe';
 
 export interface Draft {
   readonly fields: Readonly<Record<string, unknown>>;
@@ -26,7 +31,7 @@ export type FlushResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: 'failed' | 'timeout'; readonly keys: readonly string[] };
 
-export interface DraftStore {
+export interface DraftStore extends DraftWipeTransactions {
   read(key: string): Promise<DraftRead>;
   list(): Promise<{ readonly keys: readonly string[]; readonly failed: boolean }>;
   write(key: string, draft: Draft): void;
@@ -318,6 +323,7 @@ export function createDraftStore(factory?: Factory, runner?: DraftTransactionRun
   }
 
   return {
+    ...createDraftWipeTransactions(run, isDraft, (key) => pending.has(key) || claims.has(key)),
     flush,
     read,
     async list() {

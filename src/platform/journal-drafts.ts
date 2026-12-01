@@ -106,5 +106,10 @@ export function createJournalHost(api: ViewApi) {
     },
   };
 
-  return { facade, drafts: createDraftStore(undefined, runTransaction), readAccess };
+  return {
+    facade,
+    drafts: createDraftStore(undefined, runTransaction),
+    readAccess,
+    hasProfileApi: Boolean(api.getJournalProfileCapability),
+  };
 }
