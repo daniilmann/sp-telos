@@ -72,7 +72,7 @@ export async function resumeVerifiedBackup(page: Page) {
     .click();
   const datasetChoice = page.getByRole('dialog', { name: 'This device already has data' });
   const synced = page.locator(
-    'body:not(:has(mat-dialog-container)) button.sync-btn[data-sync-confirmation="remote"]:not(.is-in-progress)',
+    'body:not(:has(mat-dialog-container)) button.sync-btn[data-sync-confirmation="remote"]:not(.is-in-progress):has(mat-icon[data-mat-icon-name="sync_done"])',
   );
   await expect(datasetChoice.or(synced)).toBeVisible({ timeout: 60_000 });
   if (await datasetChoice.isVisible()) {
