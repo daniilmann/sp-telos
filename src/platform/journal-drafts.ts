@@ -15,6 +15,7 @@ const unavailable = 'Хранилище дневника недоступно.';
 
 export function createJournalHost(api: ViewApi) {
   let binding: JournalProfileBindingV1 | undefined;
+  let awaitingFirstCapture = false;
   const draftMethods = [
     api.openJournalDraftConnection,
     api.reserveJournalDraftGrant,
@@ -29,22 +30,36 @@ export function createJournalHost(api: ViewApi) {
     ...draftMethods,
   ].every((method) => method === undefined);
   const hasDraftMethods = draftMethods.every((method) => typeof method === 'function');
+  const hasCaptureMethods =
+    typeof api.getJournalCaptureState === 'function' &&
+    typeof api.getJournalSaveReceipt === 'function';
 
-  async function capability() {
+  async function capability(allowFirstCapture = false) {
     const result = await api.getJournalProfileCapability?.();
-    if (result?.version !== 1 || result.state !== 'ready') return;
-    binding ??= result.binding;
-    if (result.binding === binding) return result;
-    return undefined;
+    if (result?.version !== 1) return;
+    if (result.state === 'closed') {
+      // The host also reports scope while it verifies the ordinary network return.
+      if (result.reason !== 'scope') awaitingFirstCapture = false;
+      return;
+    }
+    if (binding === undefined) {
+      binding = result.binding;
+      awaitingFirstCapture = result.sync === 'paused';
+    }
+    if (result.binding !== binding) {
+      if (result.sync === 'paused') awaitingFirstCapture = false;
+      if (!allowFirstCapture || !awaitingFirstCapture || result.sync !== 'ready') return;
+      binding = result.binding;
+    }
+    if (result.sync === 'ready') awaitingFirstCapture = false;
+    return result;
   }
 
   async function readAccess(): Promise<JournalAccess> {
     if (!hasDraftMethods) return 'memory';
-    const admitted = await capability();
+    const admitted = await capability(hasCaptureMethods);
     if (!admitted) return 'memory';
-    return admitted.sync === 'ready' && api.getJournalCaptureState && api.getJournalSaveReceipt
-      ? 'ready'
-      : 'local';
+    return admitted.sync === 'ready' && hasCaptureMethods ? 'ready' : 'local';
   }
 
   async function currentBinding() {
