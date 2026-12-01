@@ -1,5 +1,6 @@
 import { canonicalJson } from '../core/records';
-import { putDraft } from './draft-store-put';
+import { claimDraft, isDraft, putDraft } from './draft-store-put';
+import { createWeeklyDraftProbe, type WeeklyRemoval } from './draft-store-weekly-removal';
 
 const DATABASE_NAME = 'sp-telos-drafts';
 const STORE_NAME = 'drafts';
@@ -48,12 +49,33 @@ export interface DraftStore {
   writeWipeVersion(version: string): void;
 }
 
+export interface WeeklyDraftStore extends DraftStore {
+  prepareWeeklyRemoval(
+    key: string,
+    expected: Draft,
+    isCurrent: () => boolean,
+    signal: AbortSignal,
+  ): Promise<WeeklyDraftProbe>;
+}
+
+export type WeeklyDraftInspection =
+  | { kind: 'absent' }
+  | { kind: 'different' }
+  | { kind: 'matched'; enqueueDelete: () => boolean };
+
+export type WeeklyDraftProbe = (
+  signal: AbortSignal,
+  inspected: (draft: WeeklyDraftInspection) => undefined,
+  failed: () => undefined,
+) => undefined;
+
 type Factory = Pick<IDBFactory, 'open'>;
 type Value = Draft | string | undefined;
 
 interface Pending {
   readonly value: Value;
   readonly condition: Condition | undefined;
+  readonly weekly: WeeklyRemoval | undefined;
   failed: boolean;
   running: boolean;
 }
@@ -98,20 +120,6 @@ function openDatabase(factory: Factory | undefined, invalidate: () => void): Pro
       resolve(database);
     };
   });
-}
-
-function isDraft(value: unknown): value is Draft {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'fields' in value &&
-    value.fields !== null &&
-    typeof value.fields === 'object' &&
-    'baseVer' in value &&
-    typeof value.baseVer === 'string' &&
-    'at' in value &&
-    typeof value.at === 'number'
-  );
 }
 
 function mutate(
@@ -178,7 +186,7 @@ function query<T>(
   });
 }
 
-export function createDraftStore(factory?: Factory): DraftStore {
+export function createDraftStore(factory?: Factory): WeeklyDraftStore {
   const pending = new Map<string, Pending>();
   const claims = new Set<string>();
   let connection: Promise<IDBDatabase> | undefined;
@@ -204,18 +212,21 @@ export function createDraftStore(factory?: Factory): DraftStore {
     const { condition } = attempted;
     const applicable = () => pending.get(key) === attempted && condition?.stillCurrent() === true;
     try {
-      const connected = await database();
-      // Opening the database can outlast both the confirmation and a flush deadline.
-      const applied =
-        (!condition || applicable()) && (await mutate(connected, key, attempted, applicable));
-      if (condition) condition.outcome.state = applied ? condition.success : 'skipped';
+      if (attempted.weekly) await attempted.weekly(() => pending.get(key) === attempted);
+      else {
+        const connected = await database();
+        // Opening the database can outlast both the confirmation and a flush deadline.
+        const applied =
+          (!condition || applicable()) && (await mutate(connected, key, attempted, applicable));
+        if (condition) condition.outcome.state = applied ? condition.success : 'skipped';
+      }
     } catch {
       const latest = pending.get(key);
       const revoked = latest === attempted && condition?.stillCurrent() === false;
       if (condition && (revoked || latest !== attempted)) {
         condition.outcome.state = 'skipped';
       }
-      if (revoked) pending.delete(key);
+      if (revoked || (attempted.weekly && latest === attempted)) pending.delete(key);
       else if (latest) {
         latest.running = false;
         latest.failed = true;
@@ -234,12 +245,13 @@ export function createDraftStore(factory?: Factory): DraftStore {
     checkFlush?.();
   }
 
-  function enqueue(key: string, value: Value, condition?: Condition): void {
+  function enqueue(key: string, value: Value, condition?: Condition, weekly?: WeeklyRemoval): void {
     const previous = pending.get(key);
     if (previous?.condition && !previous.running) previous.condition.outcome.state = 'skipped';
     const intent = {
       value,
       condition,
+      weekly,
       failed: previous?.failed ?? false,
       running: previous?.running ?? false,
     };
@@ -283,7 +295,7 @@ export function createDraftStore(factory?: Factory): DraftStore {
 
   function visibleIntent(key: string): Pending | undefined {
     const intent = pending.get(key);
-    return intent?.condition?.stillCurrent() === false ? undefined : intent;
+    return intent?.weekly || intent?.condition?.stillCurrent() === false ? undefined : intent;
   }
 
   function readIntent(intent: Pending | undefined, failed = intent?.failed ?? false): DraftRead {
@@ -326,8 +338,9 @@ export function createDraftStore(factory?: Factory): DraftStore {
       const drafts = new Set(
         keys.filter((key): key is string => typeof key === 'string' && key !== WIPE_VERSION_KEY),
       );
-      for (const [key, intent] of pending) {
-        if (key === WIPE_VERSION_KEY || intent.condition?.stillCurrent() === false) continue;
+      for (const key of pending.keys()) {
+        const intent = visibleIntent(key);
+        if (key === WIPE_VERSION_KEY || !intent) continue;
         if (intent.value === undefined) drafts.delete(key);
         else drafts.add(key);
       }
@@ -345,9 +358,15 @@ export function createDraftStore(factory?: Factory): DraftStore {
       if (key === WIPE_VERSION_KEY || pending.has(key) || claims.has(key)) return false;
       claims.add(key);
       try {
-        if (!(await claimDraft(database(), key, structuredClone(draft), () => !pending.has(key))))
-          return false;
-        return (await flush()).ok && !pending.has(key);
+        const claimed = await claimDraft(
+          database(),
+          STORE_NAME,
+          FLUSH_TIMEOUT_MS,
+          key,
+          structuredClone(draft),
+          () => !pending.has(key),
+        );
+        return claimed && (await flush()).ok && !pending.has(key);
       } finally {
         claims.delete(key);
       }
@@ -377,6 +396,27 @@ export function createDraftStore(factory?: Factory): DraftStore {
       enqueue(key, undefined, { expected, stillCurrent, outcome, matchTime, success: 'removed' });
       return outcome;
     },
+    async prepareWeeklyRemoval(key, expected, isCurrent, signal) {
+      if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
+      const original = structuredClone(expected);
+      const current = () => {
+        try {
+          return !signal.aborted && isCurrent();
+        } catch {
+          return false;
+        }
+      };
+      return createWeeklyDraftProbe(await database(), STORE_NAME, key, {
+        current,
+        signal,
+        isFree: () => !pending.has(key) && !claims.has(key),
+        matches: (stored) =>
+          isDraft(stored) && stored.at === original.at && sameDraft(stored, original),
+        enqueue: (weekly) => {
+          enqueue(key, undefined, undefined, weekly);
+        },
+      });
+    },
     async readWipeVersion() {
       const intent = pending.get(WIPE_VERSION_KEY);
       if (intent && typeof intent.value === 'string') return intent.value;
@@ -388,49 +428,4 @@ export function createDraftStore(factory?: Factory): DraftStore {
       enqueue(WIPE_VERSION_KEY, version);
     },
   };
-}
-
-function claimDraft(
-  connection: Promise<IDBDatabase>,
-  key: string,
-  draft: Draft,
-  applicable: () => boolean,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let transaction: IDBTransaction | undefined;
-    let expired = false;
-    const finish = (committed: boolean) => {
-      clearTimeout(timer);
-      resolve(committed);
-    };
-    const timer = setTimeout(() => {
-      expired = true;
-      try {
-        transaction?.abort();
-      } catch {
-        // A completed transaction cannot be aborted; leave its source intact.
-      }
-      finish(false);
-    }, FLUSH_TIMEOUT_MS);
-    void connection
-      .then((database) => {
-        if (expired || !applicable()) {
-          finish(false);
-          return;
-        }
-        transaction = database.transaction(STORE_NAME, 'readwrite');
-        transaction.oncomplete = () => {
-          finish(true);
-        };
-        transaction.onabort = () => {
-          finish(false);
-        };
-        putDraft(transaction, transaction.objectStore(STORE_NAME), key, draft, {
-          claim: applicable,
-        });
-      })
-      .catch(() => {
-        finish(false);
-      });
-  });
 }
