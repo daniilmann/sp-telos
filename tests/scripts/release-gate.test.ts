@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -233,29 +234,28 @@ function validateBrowserReport(
   report: ReturnType<typeof completedBrowserReport>,
   scenarios: Record<string, string[]> | 'live' = browserScenarios,
 ) {
-  const lines = (checkRequiredStep(gate.jobs.browser!, stand)?.run ?? '').split('\n');
-  const playwright = lines.findIndex((line) => stand.test(line));
-  const workflowValidator = lines
-    .slice(playwright + 1)
-    .join('\n')
-    .trim();
-  expect(playwright).toBeGreaterThanOrEqual(0);
-  expect(workflowValidator, 'The browser job must validate the reported results').not.toBe('');
-  const listPattern = /def required_scenarios:\s*\{[^}]+\}/;
-  expect(workflowValidator).toMatch(listPattern);
-  // Replay each historical list with the same report predicate used by the live gate.
-  const requiredList = `def required_scenarios: ${JSON.stringify(scenarios)}`;
-  const validator =
-    scenarios === 'live' ? workflowValidator : workflowValidator.replace(listPattern, requiredList);
+  const sharedPath = 'scripts/validate-browser-report.jq';
+  if (scenarios === 'live') {
+    const command =
+      /^jq -es -f scripts\/validate-browser-report\.jq "\$PLAYWRIGHT_JSON_OUTPUT_FILE"(?: |$)/m;
+    const releaseStep = checkRequiredStep(gate.jobs.browser!, stand)?.run ?? '';
+    expect(releaseStep.search(command)).toBeGreaterThan(releaseStep.search(stand));
+    expect(runs(workflow('plugin-api-branch-gate.yml').jobs['branch-gate']!, command)).toBe(true);
+  }
 
-  // Playwright can exit successfully with an incomplete selection. Exercise the shell
-  // that consumes its JSON after that exit, without starting the browser stand.
   const directory = mkdtempSync(join(tmpdir(), 'sp-telos-release-report-'));
   try {
-    const reportFile = join(directory, 'stand-report.json');
-    writeFileSync(reportFile, JSON.stringify(report));
-    const result = spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', validator], {
-      env: { PATH: process.env.PATH, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile },
+    let validatorFile = fileURLToPath(new URL('../../' + sharedPath, import.meta.url));
+    if (scenarios !== 'live') {
+      // Replay the historical list with the same predicate as the live gate.
+      const requiredList = `def required_scenarios: ${JSON.stringify(scenarios)}`;
+      const listPattern = /def required_scenarios:\s*\{[^}]+\}/;
+      validatorFile = join(directory, 'historical-report.jq');
+      writeFileSync(validatorFile, read(sharedPath).replace(listPattern, requiredList));
+    }
+    const result = spawnSync('/bin/bash', ['-c', 'jq -es -f "$1"', 'jq', validatorFile], {
+      env: { PATH: process.env.PATH },
+      input: JSON.stringify(report),
       encoding: 'utf8',
       timeout: 5000,
     });

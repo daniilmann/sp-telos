@@ -323,3 +323,6 @@ jobs:
       - run: npm run build
       - run: npm run pack
       - run: npm run check:sh
+      - name: Validate the branch browser report
+        if: env.PLAYWRIGHT_JSON_OUTPUT_FILE != ''
+        run: jq -es -f scripts/validate-browser-report.jq "$PLAYWRIGHT_JSON_OUTPUT_FILE" > /dev/null
