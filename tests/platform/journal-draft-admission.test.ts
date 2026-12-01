@@ -190,6 +190,34 @@ it('does not open the legacy store for an incomplete V1 surface', async () => {
   expect(openJournalDraftConnection).not.toHaveBeenCalled();
 });
 
+it('keeps journal input in memory when the host returns an unsupported capability version', async () => {
+  const { database, disk, seed } = fixture();
+  await seed();
+  const open = vi.fn(database.factory.open);
+  vi.stubGlobal('indexedDB', { open });
+  const future = { ...ready, version: 2 } as unknown as JournalProfileCapabilityV1;
+  const api = v1Host(database.factory, () => future);
+  const openJournalDraftConnection = vi.spyOn(api, 'openJournalDraftConnection');
+  const host = createJournalHost(api);
+  const { facade } = createJournalFacade(EMPTY_STATE);
+  const editor = createJournalEditor({ ...host, facade, now: Date.now, newId: () => id });
+
+  await editor.open();
+  expect(editor.view().access).toBe('memory');
+  editor.input({ text: 'Текст открытого окна' });
+  await editor.save();
+  expect(editor.view()).toMatchObject({
+    access: 'memory',
+    entry: { text: 'Текст открытого окна' },
+  });
+  expect(await host.knownDrafts.list()).toEqual({ failed: true, keys: [] });
+  expect(openJournalDraftConnection).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  expect(disk().get(journalKey)).toEqual(journal);
+  expect(facade.submit).not.toHaveBeenCalled();
+  editor.close();
+});
+
 it('keeps the old host wipe for Goal/KR and confines journal input to memory', async () => {
   const { database, commit, disk, seed } = fixture();
   await seed();
