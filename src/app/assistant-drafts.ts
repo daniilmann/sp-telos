@@ -11,6 +11,11 @@ export interface AssistantOwnerInput {
   readonly krRef?: string;
 }
 
+export type AssistantDraftReadResult =
+  | { readonly status: 'found'; readonly input: AssistantOwnerInput }
+  | { readonly status: 'missing' }
+  | { readonly status: 'failed' };
+
 interface DraftPorts {
   readonly drafts: DraftStore;
   readonly now: () => number;
@@ -67,6 +72,31 @@ export function createAssistantDrafts({
     }
   }
 
+  async function readResult(
+    scope: AssistantDraftScope,
+    krRef?: string,
+  ): Promise<AssistantDraftReadResult> {
+    if (!isCurrent(scope)) return { status: 'missing' };
+    const key = draftKey(scope);
+    const order = latest.get(key);
+    try {
+      if (!(await drafts.flush()).ok) return { status: 'failed' };
+      if (!isCurrent(scope)) return { status: 'missing' };
+      const { failed, value } = await drafts.read(key);
+      if (failed) return { status: 'failed' };
+      if (value?.baseVer !== String(scope.generation)) return { status: 'missing' };
+      const input = ownerInput(value.fields);
+      if (!input || input.krRef !== krRef || !(await verifyOwnerInput(scope, input))) {
+        return { status: 'missing' };
+      }
+      return isCurrent(scope) && latest.get(key) === order
+        ? { status: 'found', input }
+        : { status: 'missing' };
+    } catch {
+      return { status: 'failed' };
+    }
+  }
+
   return {
     async save(scope: AssistantDraftScope, value: unknown): Promise<boolean> {
       const input = ownerInput(value);
@@ -84,16 +114,10 @@ export function createAssistantDrafts({
       scope: AssistantDraftScope,
       krRef?: string,
     ): Promise<AssistantOwnerInput | undefined> {
-      if (!isCurrent(scope)) return undefined;
-      const key = draftKey(scope);
-      const order = latest.get(key);
-      if (!(await drafts.flush()).ok || !isCurrent(scope)) return undefined;
-      const result = await drafts.read(key);
-      if (result.failed || result.value?.baseVer !== String(scope.generation)) return undefined;
-      const input = ownerInput(result.value.fields);
-      if (!input || input.krRef !== krRef || !(await admitted(scope, input))) return undefined;
-      return isCurrent(scope) && latest.get(key) === order ? input : undefined;
+      const result = await readResult(scope, krRef);
+      return result.status === 'found' ? result.input : undefined;
     },
+    readResult,
     async clearAfterWipe(
       scope: AssistantDraftScope,
       throughGeneration = scope.generation,
@@ -129,7 +153,7 @@ export type AssistantDraftRequest = { readonly scope: AssistantDraftScope } & (
   | { readonly operation: 'clear-after-wipe'; readonly throughGeneration: number }
 );
 
-export type AssistantDraftResponse = boolean | AssistantOwnerInput | undefined;
+export type AssistantDraftResponse = boolean | AssistantDraftReadResult;
 
 export interface AssistantDraftDocumentPort {
   connect(handle: (request: AssistantDraftRequest) => Promise<AssistantDraftResponse>): void;
@@ -145,12 +169,13 @@ function connectDraftDocument(port: AssistantDraftDocumentPort) {
   });
 
   port.connect(async (request) => {
+    // Main revokes this document before opening another with a new scope.
     boundScope ??= { ...request.scope };
     switch (request.operation) {
       case 'save':
         return drafts.save(request.scope, request.input);
       case 'read':
-        return drafts.read(request.scope, request.krRef);
+        return drafts.readResult(request.scope, request.krRef);
       case 'clear-after-wipe':
         return request.throughGeneration < request.scope.generation
           ? drafts.clearAfterWipe(request.scope, request.throughGeneration)
