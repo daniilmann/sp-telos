@@ -56,6 +56,7 @@ class FakeTransaction extends EventTarget {
     if (name !== this.data.storeName) throw new DOMException('Unknown store', 'NotFoundError');
     return {
       get: (key: IDBValidKey) => this.#read(() => this.data.rows.get(key)),
+      getKey: (key: IDBValidKey) => this.#read(() => (this.data.rows.has(key) ? key : undefined)),
       getAll: () => this.#read(() => [...this.data.rows.values()]),
       getAllKeys: () => this.#read(() => [...this.data.rows.keys()]),
       put: (value: unknown, key: IDBValidKey) => this.#mutate({ kind: 'put', value, key }),

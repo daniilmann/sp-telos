@@ -263,6 +263,51 @@ export function registerDraftRemovalScenarios(): void {
       expect(await store.flush()).toEqual(clean);
     });
 
+    it.each([
+      { row: 'A with an extra own field', value: { ...draftA, extra: true } },
+      { row: 'a stored undefined value', value: undefined },
+    ])('reports different and preserves $row', async ({ value }) => {
+      const database = createFakeDraftDatabase();
+      const { factory, requests } = observeRequests(database);
+      const store = createDraftStore(factory);
+
+      const absent = await inspectWeeklyDraft(store, draftA);
+      expect(absent.inspected).toHaveBeenCalledExactlyOnceWith({ kind: 'absent' });
+      expect(absent.storageFailed).not.toHaveBeenCalled();
+      expect(requests).toEqual([]);
+      expect(await store.list()).toEqual({ keys: [], failed: false });
+      expect(database.committedRows(databaseName).has(key)).toBe(false);
+
+      const opening = factory.open(databaseName);
+      await settle();
+      const seed = opening.result.transaction('drafts', 'readwrite');
+      seed.objectStore('drafts').put(value, key);
+      await settle();
+      const writing = database.mutations[0]!;
+      writing.succeedRequest();
+      writing.complete();
+      opening.result.close();
+
+      const persisted = new Map([[key, value]]);
+      expect(requests).toEqual([put]);
+      expect(await store.list()).toEqual(listed);
+      expect(database.committedRows(databaseName)).toStrictEqual(persisted);
+
+      const result = await inspectWeeklyDraft(store, draftA);
+      const removing = database.mutations[1];
+      if (removing) {
+        removing.succeedRequest();
+        removing.complete();
+        await settle();
+      }
+
+      expect.soft(result.inspected).toHaveBeenCalledExactlyOnceWith({ kind: 'different' });
+      expect.soft(result.storageFailed).not.toHaveBeenCalled();
+      expect.soft(requests.filter(([kind]) => kind === 'delete')).toEqual([]);
+      expect.soft(await store.list()).toEqual(listed);
+      expect.soft(database.committedRows(databaseName)).toStrictEqual(persisted);
+    });
+
     it.each(['abort', 'timeout'] as const)(
       'shares one explicit write of B and one deadline after A aborts (%s)',
       async (outcome) => {
