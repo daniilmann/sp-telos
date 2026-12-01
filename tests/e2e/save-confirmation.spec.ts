@@ -296,6 +296,8 @@ test('Import revokes confirmation for identical data', async ({ stand }) => {
   const initial = await create(connected, 'Before import');
   await confirm(connected, initial);
   await expect.poll(() => draft(form(connected), initial.key)).toBeUndefined();
+  await button(connected.frame, 'К списку').click();
+  await expect(button(connected.frame, 'Before import')).toBeVisible();
   const unsent = await create(connected, 'Unsubmitted change');
   await confirm(connected, unsent);
   const reason = 'Local reason left unsubmitted';
