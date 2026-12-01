@@ -18,7 +18,7 @@ type Write = { key: string; value: string };
 export async function rotateBackup(
   profile: StandProfile,
   release: () => Promise<void>,
-  options: { allowLegacy?: boolean; checkWaiting?: () => Promise<void> } = {},
+  options: { backupFile?: string; allowLegacy?: boolean; checkWaiting?: () => Promise<void> } = {},
 ) {
   const { page, frame } = profile;
   let importing: Promise<void> | undefined;
@@ -36,7 +36,7 @@ export async function rotateBackup(
             : undefined,
       };
     });
-    const backup = await exportBackup(page);
+    const backup = options.backupFile ?? (await exportBackup(page));
     if (options.allowLegacy && !(await observation.evaluate(({ supported }) => supported))) {
       await importBackup(page, backup);
       return 'legacy';
