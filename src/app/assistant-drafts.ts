@@ -13,6 +13,7 @@ export interface AssistantOwnerInput {
 
 export type AssistantDraftReadResult =
   | { readonly status: 'found'; readonly input: AssistantOwnerInput }
+  | { readonly status: 'occupied' }
   | { readonly status: 'missing' }
   | { readonly status: 'failed' };
 
@@ -86,12 +87,11 @@ export function createAssistantDrafts({
       if (failed) return { status: 'failed' };
       if (value?.baseVer !== String(scope.generation)) return { status: 'missing' };
       const input = ownerInput(value.fields);
-      if (!input || input.krRef !== krRef || !(await verifyOwnerInput(scope, input))) {
+      if (!input || !(await verifyOwnerInput(scope, input))) {
         return { status: 'missing' };
       }
-      return isCurrent(scope) && latest.get(key) === order
-        ? { status: 'found', input }
-        : { status: 'missing' };
+      if (!isCurrent(scope) || latest.get(key) !== order) return { status: 'missing' };
+      return input.krRef === krRef ? { status: 'found', input } : { status: 'occupied' };
     } catch {
       return { status: 'failed' };
     }
