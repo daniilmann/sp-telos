@@ -3,24 +3,25 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Task } from '@super-productivity/plugin-api';
 import { EDIT_INTERVAL_MS } from '../../src/app/commands';
-import { formatSaveTime } from '../../src/app/save-status';
 import { canonicalJson, WIPE_KEY } from '../../src/core/records';
+import { WIPE_VERSION_KEY } from '../../src/platform/draft-wipe';
 import * as native from './initiative-task.fixtures';
+import * as journal from './journal-observations.fixtures';
+import type { Write } from './journal-observations.fixtures';
 import * as host from './save-confirmation.fixtures';
 import * as bench from './stand';
 import type { Stand, StandProfile } from './stand';
 
 const { expect, test } = bench;
-const { form, load, pressEnter, draft, confirm, saved } = host;
+const { confirmJournal, expectValue, rotate, version, writeFrom } = journal;
+const { form, load, pressEnter, draft, saved } = host;
 const prefix = 'journal-entry:';
 const button = (p: StandProfile, name: string) => host.button(p.frame, name);
 const input = (p: StandProfile) => p.frame.getByRole('textbox', { name: /текст/i });
-const picker = (p: StandProfile) => native.field(p.frame, 'Задача');
+const picker = (p: StandProfile) => native.field(p.frame, 'Связь');
 const row = (p: StandProfile, text: string) =>
   p.frame.getByRole('button').filter({ hasText: text.trim().replace(/\s+/g, ' ') });
 const press = (p: StandProfile, name: string) => pressEnter(button(p, name));
-type Write = { key: string; value: string; base: string };
-type Version = { at: number; ver: string; createdAt?: number };
 type Attempt = NonNullable<Parameters<Stand['newProfile']>[0]>;
 
 async function open(p: StandProfile) {
@@ -44,7 +45,7 @@ async function clients(stand: Stand, attempt?: Attempt) {
       await native.ready(p);
     }
     const write = await host.create(author, 'Sync control ' + randomUUID());
-    await confirm(author, write);
+    await host.confirm(author, write);
     await expect.poll(() => load(form(reader), write.key), { timeout: 30_000 }).toBe(write.value);
     await press(author, 'К списку');
   });
@@ -58,30 +59,16 @@ async function start(p: StandProfile) {
   await expect(input(p)).toBeFocused();
 }
 
+async function linkTask(p: StandProfile, label: string) {
+  await press(p, 'Добавить связь');
+  await native.choose(picker(p), label);
+}
+
 async function onlyDraft(p: StandProfile) {
   const keys = await host.draftKeys(form(p));
   const journal = keys?.filter((key) => typeof key === 'string' && key.startsWith(prefix));
   expect(journal).toHaveLength(1);
   return journal![0] as string;
-}
-
-async function writeFrom(p: StandProfile, action: () => Promise<unknown>, base = 'absent') {
-  const observed = await native.observePlans(p);
-  await action();
-  await expect.poll(observed.read).toHaveLength(1);
-  const [plan] = (await observed.read()) as { writes: Write[] }[];
-  expect(plan).toMatchObject({ origin: 'manual', v: 2, writes: [{ base }] });
-  const write = plan!.writes[0]!;
-  expect(write.key).toMatch(/^journal-entry:[\da-f-]{36}$/);
-  await expect.poll(() => load(form(p), write.key)).toBe(write.value);
-  await observed.dispose();
-  return write;
-}
-
-function version(write: Write) {
-  const { at, ver, createdAt } = JSON.parse(write.value) as Version;
-  expect(ver).toMatch(/^[\da-f-]{36}$/);
-  return { at, ver, createdAt };
 }
 
 function exactEntry(write: Write, text: string, link?: string, createdAt?: number) {
@@ -93,18 +80,23 @@ function exactEntry(write: Write, text: string, link?: string, createdAt?: numbe
 }
 
 async function receive(p: StandProfile, write: Write, text?: string) {
-  await expect.poll(() => load(form(p), write.key), { timeout: 60_000 }).toBe(write.value);
+  await expectValue(p, write, 60_000);
   expect((await host.status(form(p), [write.key])).keys[write.key]).toEqual({ state: 'unknown' });
   expect(await draft(form(p), write.key)).toBeUndefined();
   await expect(p.frame.getByText(saved)).toHaveCount(0);
-  if (text) await expect(row(p, text).first()).toBeVisible();
+  if (text) {
+    await pressEnter(row(p, text).first());
+    await expect(input(p)).toHaveValue(text);
+    await expect(p.frame.getByText(saved)).toHaveCount(0);
+    await press(p, 'К списку');
+  }
 }
 
 async function add(p: StandProfile, text: string, label?: string) {
   await start(p);
-  if (label) await native.choose(picker(p), label);
+  if (label) await linkTask(p, label);
   const write = await writeFrom(p, () => input(p).fill(text));
-  await confirm(p, write);
+  await confirmJournal(p, write);
   await press(p, 'К списку');
   return write;
 }
@@ -127,7 +119,7 @@ test('Create a journal entry and read it on a second client', async ({ stand }) 
     await expect(input(author)).toBeFocused();
     await expect(input(author)).toHaveValue(text);
   });
-  await confirm(author, first);
+  await confirmJournal(author, first);
   await press(author, 'К списку');
   const second = await add(author, text);
   const original = exactEntry(first, text);
@@ -211,7 +203,10 @@ async function remove(p: StandProfile, write: Write, text: string) {
   const tombstone = await writeFrom(p, deleteEntry, version(write).ver);
   const { at, ver } = version(tombstone);
   expect(tombstone.key).toBe(write.key);
+  expect(ver).not.toBe(version(write).ver);
   expect(tombstone.value).toBe(canonicalJson({ v: 2, at, ver, deleted: true }));
+  await confirmJournal(p, tombstone, 'tombstone');
+  await expect(row(p, text)).toHaveCount(0);
   return tombstone;
 }
 
@@ -248,9 +243,19 @@ test('Keep a journal reference through archive and backup import', async ({ stan
   const dangling = await writeFrom(author, () => input(author).fill(changed), original.ver);
   expect(dangling.key).toBe(kept.key);
   exactEntry(dangling, changed, link, original.createdAt);
-  await confirm(author, dangling);
+  await confirmJournal(author, dangling);
   await press(author, 'К списку');
-  const tombstone = await remove(author, first, 'Linked journal');
+  await pressEnter(row(author, 'Linked journal'));
+  const firstVersion = version(first);
+  const detached = await writeFrom(author, () => picker(author).selectOption(''), firstVersion.ver);
+  expect(detached.key).toBe(first.key);
+  expect(exactEntry(detached, 'Linked journal', undefined, firstVersion.createdAt).ver).not.toBe(
+    firstVersion.ver,
+  );
+  await confirmJournal(author, detached);
+  await receive(reader, detached, 'Linked journal');
+  await press(author, 'К списку');
+  const tombstone = await remove(author, detached, 'Linked journal');
   await receive(reader, dangling, changed);
   await receive(reader, tombstone);
   await expect(row(reader, 'Linked journal')).toHaveCount(0);
@@ -259,11 +264,6 @@ test('Keep a journal reference through archive and backup import', async ({ stan
   await receive(imported, tombstone);
   await expect(row(imported, 'Linked journal')).toHaveCount(0);
   await expect(imported.frame.getByText(/Недоступно/).first()).toBeVisible();
-  await pressEnter(row(imported, changed));
-  const detach = () => picker(imported).selectOption('');
-  const detached = await writeFrom(imported, detach, version(dangling).ver);
-  expect(detached.key).toBe(dangling.key);
-  exactEntry(detached, changed, undefined, original.createdAt);
   await native.restoreDeletedTask(stand, author, id, renamed);
   await open(author);
   await expect(author.frame.getByText(renamed).first()).toBeVisible();
@@ -335,35 +335,35 @@ async function corrupt(stand: Stand, attempt: Attempt, privateFields: string[]) 
     expect(diagnostics.join('\n')).not.toContain(field);
 }
 
-async function rotate(p: StandProfile, { key, value }: Write) {
-  const before = await host.deviceId(p.page);
-  await bench.exportAndImport(p.page);
-  await expect.poll(() => host.deviceId(p.page)).not.toBe(before);
-  expect((await host.status(form(p), [key])).keys[key]).toEqual({ state: 'unknown' });
-  await expect(p.frame.getByText(saved)).toHaveCount(0);
-  expect(await load(form(p), key)).toBe(value);
-}
-
 async function wipe(author: StandProfile, reader: StandProfile) {
+  const text = 'Pending synthetic wipe input';
   await start(reader);
-  await input(reader).fill('Pending synthetic wipe input');
+  await input(reader).fill(text);
   await press(reader, 'К списку');
   const key = await onlyDraft(reader);
-  const ver = randomUUID();
-  const marker = canonicalJson({ v: 2, ver, at: Date.now() });
-  await form(author).evaluate(
-    (_body, [key, raw]) => PluginAPI.persistDataSynced(raw!, key),
-    [WIPE_KEY, marker],
-  );
-  await host.sync(form(author));
-  await expect.poll(() => load(form(reader), WIPE_KEY), { timeout: 30_000 }).toBe(marker);
-  const removeDrafts = button(reader, 'Удалить черновики');
-  await expect(removeDrafts).toHaveCount(1);
-  await press(reader, 'Обновить');
-  await expect(removeDrafts).toHaveCount(1);
-  await removeDrafts.click();
-  await expect.poll(() => draft(form(reader), 'meta:last-handled-wipe')).toBe(ver);
-  expect(await draft(form(reader), key)).toBeUndefined();
+  const original = await draft(form(reader), key);
+  expect(original).toMatchObject({ fields: { text }, intentId: expect.any(String) });
+  const question = reader.frame.getByRole('region', { name: 'Очистка черновиков', exact: true });
+
+  for (const choice of ['Оставить', 'Удалить'] as const) {
+    const ver = randomUUID();
+    const marker = canonicalJson({ v: 2, ver, at: Date.now() });
+    await form(author).evaluate((_body, { key, raw }) => PluginAPI.persistDataSynced(raw, key), {
+      key: WIPE_KEY,
+      raw: marker,
+    });
+    await host.sync(form(author));
+    await expect.poll(() => load(form(reader), WIPE_KEY), { timeout: 30_000 }).toBe(marker);
+    await press(reader, 'Обновить');
+    await expect(question).toHaveCount(1);
+    await expect(question.getByText(/Черновиков на этом устройстве: 1\.$/)).toBeVisible();
+    expect(await draft(form(reader), key)).toEqual(original);
+    await pressEnter(question.getByRole('button', { name: choice, exact: true }));
+    await expect.poll(() => draft(form(reader), WIPE_VERSION_KEY)).toBe(ver);
+    expect(await draft(form(reader), key)).toEqual(choice === 'Оставить' ? original : undefined);
+    await press(reader, 'Обновить');
+    await expect(question).toHaveCount(0);
+  }
 }
 
 test('Recover journal input without assistant access', async ({ stand, pluginZip }) => {
@@ -383,7 +383,7 @@ test('Recover journal input without assistant access', async ({ stand, pluginZip
   await open(p);
   await p.context.setOffline(true);
   await start(p);
-  await native.choose(picker(p), label);
+  await linkTask(p, label);
   await input(p).fill(text);
   await press(p, 'К списку');
   const key = await onlyDraft(p);
@@ -400,20 +400,15 @@ test('Recover journal input without assistant access', async ({ stand, pluginZip
     });
     expect(write.key).toBe(key);
     exactEntry(write, text, link);
-    await confirm(p, write);
-    const receipt = (await host.status(form(p), [key])).keys[key];
-    if (receipt?.state !== 'saved') throw new Error('Expected a host receipt');
-    const zone = await p.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
-    const time = formatSaveTime(receipt.savedAt, zone);
-    await expect(p.frame.getByText('Сохранено в ' + time)).toBeVisible();
+    await confirmJournal(p, write);
     await hold.entered();
     await receive(reader, write, text);
-    await rotate(p, write);
-    await hold.release();
+    await rotate(p, write, hold.release);
     await expect.poll(hold.read).toMatchObject({ outcome: 'complete', deletes: 1 });
   } finally {
     await hold.release();
   }
+  await stand.connectSync(author);
   author.frame = await stand.openPlugin(author.page);
   await open(author);
   await wipe(author, reader);
