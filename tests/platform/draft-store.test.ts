@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDraftStore } from '../../src/platform/draft-store';
 import { removeConfirmedDraft } from '../../src/platform/facade';
+import { registerDraftRemovalScenarios } from '../fakes/draft-removal-scenarios';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 import { createDeferred } from '../fakes/fake-facade';
 
@@ -64,6 +65,8 @@ async function commitNext(database: Database): Promise<void> {
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
+
+registerDraftRemovalScenarios();
 
 it('keeps another connection’s draft committed after the final confirmation read', async () => {
   const database = createFakeDraftDatabase();
