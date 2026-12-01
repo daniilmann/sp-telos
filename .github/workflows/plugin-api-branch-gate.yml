@@ -2,7 +2,7 @@ name: Plugin API branch gate
 
 on:
   push:
-    branches: [codex/annual-goals]
+    branches: [codex/manual-journal]
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,7 @@ env:
 jobs:
   package-types:
     name: Package pinned fork types
-    if: &branch-ref github.ref == 'refs/heads/codex/annual-goals'
+    if: &branch-ref github.ref == 'refs/heads/codex/manual-journal'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -156,9 +156,10 @@ jobs:
           set -euo pipefail
           fork_head="$(git rev-parse HEAD)"
           [[ "$fork_head" == "$FORK_SHA" ]] || { echo 'Unexpected fork HEAD.' >&2; exit 1; }
-          npm install
+          npm ci
           node fork/apply-identity.mjs --tag "v$PACKAGE_VERSION"
           GITHUB_SHA="$fork_head" npm run buildFrontend:prodWeb -- --stats-json
+          git diff --exit-code "$fork_head" -- package-lock.json
           dir=dist/browser
           test -s "$dir/index.html"
           node fork/release-route.mjs check-web-specs "$dir" dist/browser-stats.json
@@ -180,7 +181,7 @@ jobs:
   branch-gate:
     name: Branch Plugin API checks
     needs: [package-types, fork-web]
-    if: always() && github.ref == 'refs/heads/codex/annual-goals'
+    if: always() && github.ref == 'refs/heads/codex/manual-journal'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

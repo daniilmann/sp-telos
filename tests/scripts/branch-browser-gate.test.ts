@@ -21,7 +21,10 @@ interface Job {
 }
 
 const workflowFile = new URL('../../.github/workflows/plugin-api-branch-gate.yml', import.meta.url);
-const branch = parse(readFileSync(workflowFile, 'utf8')) as { jobs: Record<string, Job> };
+const branch = parse(readFileSync(workflowFile, 'utf8')) as {
+  on: { push: { branches: string[] }; workflow_dispatch?: unknown };
+  jobs: Record<string, Job>;
+};
 const pack = /^npm run pack\b/m;
 const stand = /^npm run test:e2e\b/m;
 const standAssets = /SP_TELOS_E2E_WEB_DIR=%s/;
@@ -36,11 +39,19 @@ function checkRequiredStep(job: Job, command: RegExp): Step {
   return step!;
 }
 
+it('routes pushes and manual runs on the journal branch to all three jobs', () => {
+  const ref = "github.ref == 'refs/heads/codex/manual-journal'";
+  expect(branch.on.push.branches).toEqual(['codex/manual-journal']);
+  expect(branch.on).toHaveProperty('workflow_dispatch');
+  expect(branch.jobs['package-types']?.if).toBe(ref);
+  expect(branch.jobs['fork-web']?.if).toBe(ref);
+  expect(branch.jobs['branch-gate']?.if).toBe(`always() && ${ref}`);
+});
+
 it('runs the branch stand with the verified fork and the ZIP from this job', () => {
   const job = branch.jobs['branch-gate']!;
   expect(job.needs).toEqual(expect.arrayContaining(['package-types', 'fork-web']));
   const webJob = branch.jobs['fork-web']!;
-  expect(webJob.if).toBe(branch.jobs['package-types']?.if);
   expect(webJob.steps).toContainEqual(
     expect.objectContaining({
       uses: expect.stringMatching(/^actions\/checkout@/),
@@ -51,7 +62,16 @@ it('runs the branch stand with the verified fork and the ZIP from this job', () 
       },
     }),
   );
-  checkRequiredStep(webJob, /^GITHUB_SHA="\$fork_head" npm run buildFrontend:prodWeb\b/m);
+  const buildWeb = /^GITHUB_SHA="\$fork_head" npm run buildFrontend:prodWeb\b/m;
+  const webScript = checkRequiredStep(webJob, buildWeb).run!;
+  const forkCheck = webScript.indexOf('[[ "$fork_head" == "$FORK_SHA" ]]');
+  const install = webScript.search(/^npm ci$/m);
+  expect(forkCheck).toBeGreaterThanOrEqual(0);
+  expect(install).toBeGreaterThan(forkCheck);
+  expect(install).toBeLessThan(webScript.search(/^node fork\/apply-identity\.mjs\b/m));
+  expect(
+    webScript.search(/^git diff --exit-code "\$fork_head" -- package-lock\.json$/m),
+  ).toBeGreaterThan(webScript.search(buildWeb));
   const steps = job.steps;
   const packStep = checkRequiredStep(job, pack);
   const standStep = checkRequiredStep(job, stand);
