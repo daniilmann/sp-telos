@@ -1,7 +1,7 @@
 import type { JournalProfileBindingV1 } from '@super-productivity/plugin-api';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createGoalEditor } from '../../src/app/goal-editor';
-import { applyPlan, EMPTY_STATE } from '../../src/core/plan';
+import { applyPlan, buildPlan, EMPTY_STATE } from '../../src/core/plan';
 import { canonicalJson } from '../../src/core/records';
 import { createDraftStore } from '../../src/platform/draft-store';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
@@ -11,6 +11,7 @@ import {
   goalWrite,
   manualPlan,
   replyToPluginMessage,
+  versionOf,
 } from '../fakes/fake-facade';
 
 const documentBinding = 'source-document';
@@ -82,16 +83,29 @@ async function openBridge(hasV1: boolean, stamp: string | null) {
     );
   });
   const parent = { postMessage };
-  vi.stubGlobal('window', {
+  const iframeWindow = {
     document,
     frameElement: frame,
     parent,
     addEventListener: (_type: string, handler: typeof receive) => {
       receive = handler;
     },
-  });
+  };
+  vi.stubGlobal('window', iframeWindow);
   const transport = await import('../../src/platform/iframe-messaging');
-  return { ...transport, host, capture, frame, deliveries, postMessage, reply };
+  return {
+    ...transport,
+    host,
+    capture,
+    deliveries,
+    postMessage,
+    reply,
+    navigateTo(binding: string) {
+      const nextDocument = stampedDocument(binding);
+      frame.contentDocument = nextDocument;
+      iframeWindow.document = nextDocument;
+    },
+  };
 }
 
 afterEach(() => {
@@ -189,7 +203,7 @@ it('keeps the document stamp outside the journal command and returns the V1 hand
   );
 });
 
-it('leaves a delayed journal reply unapplied when the frame has a new document', async () => {
+it('delivers the reopened journal form’s edit and leaves the previous reply unapplied', async () => {
   vi.useFakeTimers();
   const view = await openBridge(true, documentBinding);
   const release = createDeferred();
@@ -203,7 +217,8 @@ it('leaves a delayed journal reply unapplied when the frame has a new document',
   void outcome.then(complete);
   await vi.advanceTimersByTimeAsync(0);
   expect(view.capture).toHaveBeenCalledOnce();
-  view.frame.contentDocument = stampedDocument('next-document');
+  const reopenedBinding = 'next-document';
+  view.navigateTo(reopenedBinding);
   release.resolve();
   await Promise.all(view.deliveries);
   expect(view.reply).toHaveBeenCalledExactlyOnceWith({
@@ -214,6 +229,35 @@ it('leaves a delayed journal reply unapplied when the frame has a new document',
   });
   expect(complete).not.toHaveBeenCalled();
   expect(view.host.committed().entries[write.key]).toBe(write.value);
+
+  const plan = buildPlan(
+    'manual',
+    [
+      {
+        key: write.key,
+        base: versionOf(write),
+        record: { kind: 'journal-entry', createdAt: 20, text: 'Уточнённое наблюдение' },
+      },
+    ],
+    { at: 21, newId: () => '40000000-0000-4000-8000-000000000003' },
+  );
+  const reopened = view.sendJournalApply({ ...journalCommand, plan });
+  expect(reopened.requestId).not.toBe(requestId);
+  await Promise.all(view.deliveries);
+  const handoff = { transferred: 1, total: 1, writes: plan.writes };
+  expect(view.reply).toHaveBeenNthCalledWith(2, {
+    type: 'PLUGIN_MESSAGE_RESPONSE',
+    messageId: reopened.requestId,
+    documentBinding: reopenedBinding,
+    result: { kind: 'handoff', handoff },
+  });
+  expect(complete).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(30_000);
   await expect(outcome).resolves.toEqual({ requestId, kind: 'unknown' });
+  await expect(reopened.outcome).resolves.toEqual({
+    requestId: reopened.requestId,
+    kind: 'handoff',
+    handoff,
+  });
+  expect(view.host.committed().entries[write.key]).toBe(plan.writes[0]!.value);
 });
