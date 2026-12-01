@@ -6,7 +6,8 @@ import type { Draft, DraftStore } from '../platform/draft-store';
 import { editorRecordAt, recordAt } from './commands';
 
 type TaskIdentity = Readonly<Pick<Task, 'id' | 'title'>>;
-type WeeklyState = 'backlog' | 'planned' | 'closed' | 'cancelled';
+const weeklyStates = ['backlog', 'planned', 'closed', 'cancelled'] as const;
+type WeeklyState = (typeof weeklyStates)[number];
 
 const priorities = { low: 1, medium: 2, high: 3 } as const;
 type PriorityName = keyof typeof priorities;
@@ -66,6 +67,7 @@ interface OverviewRow extends TaskIdentity {
   readonly lastReturn?: ReturnFact;
   readonly links?: TaskLinks;
   readonly draft?: Draft;
+  readonly stale?: true;
 }
 
 export interface WeeklyTaskOverviewView {
@@ -75,17 +77,21 @@ export interface WeeklyTaskOverviewView {
   readonly archiveComplete?: boolean;
   readonly readOnlyReason?: string;
   readonly readError?: string;
+  readonly draftError?: string;
 }
+
+type OverviewDrafts = Pick<DraftStore, 'list' | 'read'>;
 
 interface OverviewDependencies {
   readonly readOverview: () => Promise<WeeklyOverviewRead>;
   readonly readLinks: () => Promise<LinkInputs>;
-  readonly drafts: Pick<DraftStore, 'read'>;
+  readonly drafts: OverviewDrafts;
   readonly publish: (view: WeeklyTaskOverviewView) => void;
 }
 
 const legacyReason = 'Эта версия приложения не поддерживает недельные действия.';
 const readError = 'Не удалось обновить недельный обзор.';
+const draftError = 'Не удалось прочитать локальные черновики.';
 
 function emptyGroups(): Record<WeeklyState, OverviewRow[]> {
   return { backlog: [], planned: [], closed: [], cancelled: [] };
@@ -141,22 +147,19 @@ function resolveTaskLinks(
   };
 }
 
-function projectOverview(
+export function projectWeeklyTaskOverview(
   read: WeeklyOverviewRead,
   links: LinkInputs,
-  drafts?: ReadonlyMap<string, Draft | undefined>,
 ): WeeklyTaskOverviewView {
   const groups = emptyGroups();
   const metadata = taskMetadata(links.state);
   const baseRow = ({ id, title }: TaskIdentity, archived: boolean): OverviewRow => {
     const meta = metadata.get(`task:${id}`);
-    const draft = drafts?.get(id);
     return {
       id,
       title,
       archived,
       ...(meta && { links: resolveTaskLinks(meta, links) }),
-      ...(draft && { draft }),
     };
   };
 
@@ -188,25 +191,83 @@ function projectOverview(
   };
 }
 
-export function projectWeeklyTaskOverview(
-  read: WeeklyOverviewRead,
-  links: LinkInputs,
+function withWeeklyDrafts(
+  view: WeeklyTaskOverviewView,
+  previous: WeeklyTaskOverviewView | undefined,
+  observed: ReadonlyMap<string, Draft>,
 ): WeeklyTaskOverviewView {
-  return projectOverview(read, links);
+  const groups = emptyGroups();
+  const freshIds = new Set(
+    Object.values(view.groups)
+      .flat()
+      .map(({ id }) => id),
+  );
+  for (const state of weeklyStates) {
+    groups[state] = view.groups[state].map((row) => {
+      const draft = observed.get(row.id);
+      return draft ? { ...row, draft } : row;
+    });
+
+    for (const row of previous?.groups[state] ?? []) {
+      const complete = row.archived ? view.archiveComplete : view.activeComplete;
+      const draft = observed.get(row.id);
+      if (!complete && draft && !freshIds.has(row.id)) {
+        groups[state].push({ ...row, draft, stale: true });
+      }
+    }
+  }
+  return { ...view, groups };
 }
 
-function readDrafts(read: WeeklyOverviewRead, drafts: Pick<DraftStore, 'read'>) {
-  const tasks =
-    read.kind === 'weekly'
-      ? uniqueTasks(read.active.tasks, read.archive.tasks)
-      : uniqueTasks(read.active, read.archived);
-  return Promise.all(
-    Array.from(tasks, async ({ task: { id } }) => {
-      const { value, failed } = await drafts.read(`weekly:${id}`);
-      if (failed) throw new Error(readError);
-      return [id, value] as const;
-    }),
+function weeklyDraftKey(id: string): string {
+  return `weekly:${id}`;
+}
+
+async function observeDraft(
+  id: string,
+  drafts: OverviewDrafts,
+  observed: Map<string, Draft>,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  if (!isCurrent()) return false;
+  try {
+    const { value, failed } = await drafts.read(weeklyDraftKey(id));
+    if (!isCurrent()) return false;
+    if (value) observed.set(id, value);
+    else if (!failed) observed.delete(id);
+    return failed;
+  } catch {
+    return true;
+  }
+}
+
+async function readDrafts(
+  view: WeeklyTaskOverviewView,
+  drafts: OverviewDrafts,
+  observed: Map<string, Draft>,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  let list: Awaited<ReturnType<OverviewDrafts['list']>>;
+  try {
+    list = await drafts.list();
+  } catch {
+    return true;
+  }
+  if (!isCurrent()) return false;
+
+  const keys = new Set(list.keys);
+  if (!list.failed) {
+    for (const id of observed.keys()) {
+      if (!keys.has(weeklyDraftKey(id))) observed.delete(id);
+    }
+  }
+  const rowsWithDrafts = Object.values(view.groups)
+    .flat()
+    .filter(({ id }) => keys.has(weeklyDraftKey(id)));
+  const failures = await Promise.all(
+    rowsWithDrafts.map(({ id }) => observeDraft(id, drafts, observed, isCurrent)),
   );
+  return list.failed || failures.includes(true);
 }
 
 export function createWeeklyTaskOverview({
@@ -218,27 +279,45 @@ export function createWeeklyTaskOverview({
   let generation = 0;
   let closed = false;
   let displayed: WeeklyTaskOverviewView | undefined;
+  const observed = new Map<string, Draft>();
 
   return {
     async refresh(): Promise<void> {
       if (closed) return;
       const started = ++generation;
       const isCurrent = () => !closed && generation === started;
-      let next: WeeklyTaskOverviewView;
+      const show = (view: WeeklyTaskOverviewView) => {
+        if (!isCurrent()) return;
+        displayed = view;
+        publish(view);
+      };
+      let hostView: WeeklyTaskOverviewView;
       try {
         const overview = await readOverview();
         if (!isCurrent()) return;
         const links = await readLinks();
         if (!isCurrent()) return;
-        const storedDrafts = await readDrafts(overview, drafts);
-        if (!isCurrent()) return;
-        next = projectOverview(overview, links, new Map(storedDrafts));
+        hostView = projectWeeklyTaskOverview(overview, links);
       } catch {
-        next = { ...(displayed ?? { groups: emptyGroups() }), readError };
+        show({ ...(displayed ?? { groups: emptyGroups() }), readError });
+        return;
       }
+
+      if (hostView.legacyRows) {
+        show(hostView);
+        return;
+      }
+
+      const previous = displayed;
+      const initial = withWeeklyDrafts(hostView, previous, observed);
+      show(initial);
       if (!isCurrent()) return;
-      displayed = next;
-      publish(next);
+      const failed = await readDrafts(initial, drafts, observed, isCurrent);
+      if (!isCurrent()) return;
+      show({
+        ...withWeeklyDrafts(hostView, previous, observed),
+        ...(failed && { draftError }),
+      });
     },
     close(): void {
       closed = true;
