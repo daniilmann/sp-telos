@@ -24,6 +24,7 @@ export function matchesOwnerMeasurement(
   if (
     end > text.length ||
     /[\d.eE+-]/.test(text.charAt(start - 1)) ||
+    (text.charAt(start - 1) === ',' && /\d/.test(text.charAt(start - 2))) ||
     /^(?:\d|[.,]\d|[eE][+-]?\d)/.test(text.slice(end))
   ) {
     return false;
