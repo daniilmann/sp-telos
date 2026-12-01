@@ -203,6 +203,55 @@ it('saves the next input in the same journal document after its first sync admis
   expect(journalWriteRecord(writes[0]!)).toMatchObject({ text: nextText });
 });
 
+it('resumes autosave after a temporary loss of journal access during refresh', async () => {
+  const { database, commit, disk, seed } = fixture();
+  await seed();
+  let mode: JournalProfileCapabilityV1 = ready;
+  const host = createJournalHost(v1Host(database.factory, () => mode));
+  const { facade } = createJournalFacade(EMPTY_STATE);
+  const options = { ...host, facade, now: Date.now, newId: randomUUID };
+  const original = createJournalEditor(options);
+
+  await original.open();
+  const key = original.view().entry!.key;
+  const text = 'Локальный черновик';
+  original.input({ text });
+  expect(await commit(host.drafts.flush())).toEqual({ ok: true });
+  const localDraft = disk().get(key);
+  expect(localDraft).toMatchObject({ fields: { text } });
+  original.close();
+
+  const journal = createJournalEditor(options);
+  await journal.open(key);
+  expect(journal.view()).toMatchObject({ access: 'local', entry: { key, text } });
+
+  mode = { version: 1, state: 'closed', reason: 'scope' };
+  await journal.refresh();
+  expect(journal.view()).toMatchObject({ access: 'memory', entry: { key, text } });
+
+  mode = { ...ready, sync: 'ready' };
+  await journal.checkAccess(host.probeSyncReady);
+  expect(journal.view()).toMatchObject({ access: 'ready', entry: { key, text } });
+
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(facade.submit).not.toHaveBeenCalled();
+  expect(disk().get(key)).toEqual(localDraft);
+
+  const freshText = `${text}\nНовое продолжение`;
+  journal.input({ text: freshText });
+  expect(await commit(host.drafts.flush())).toEqual({ ok: true });
+  expect(disk().get(key)).toMatchObject({ fields: { text: freshText } });
+  await vi.advanceTimersByTimeAsync(2000);
+  await commit(host.drafts.flush());
+
+  expect(facade.submit).toHaveBeenCalledOnce();
+  const [write] = facade.submit.mock.calls[0]![0].plan.writes;
+  expect(write).toMatchObject({ key, base: 'absent' });
+  expect(journalWriteRecord(write!)).toMatchObject({ text: freshText });
+  expect((await facade.read([key])).entries[key]).toBe(write!.value);
+  journal.close();
+});
+
 it.each(['ownership', 'scope', 'transition'] as const)(
   'has zero direct opens for the closed %s capability, including after an admitted read',
   async (reason) => {
