@@ -2,8 +2,9 @@ import type { JournalCaptureAddressV1 } from '@super-productivity/plugin-api';
 import { formatSaveTime } from '../../src/app/save-status';
 import { isPlan } from '../../src/core/plan';
 import { isUuid } from '../../src/core/records';
+import { rotateBackup } from './backup-rotation.fixtures';
 import * as host from './save-confirmation.fixtures';
-import { expect, exportAndImport, type StandProfile } from './stand';
+import { expect, type StandProfile } from './stand';
 
 const { form, load, saved } = host;
 export type Write = { key: string; value: string; requestId: string };
@@ -139,22 +140,7 @@ export async function rotate(p: StandProfile, write: Write, releaseDraft: () => 
   try {
     const before = await host.deviceId(p.page);
     if (!before) throw new Error('Expected the committed test client ID before import');
-    const releaseOnTransition = async () => {
-      try {
-        await expect
-          .poll(() =>
-            form(p).evaluate(async () => {
-              const capability = await PluginAPI.getJournalProfileCapability?.();
-              return capability?.state === 'closed' && capability.reason === 'transition';
-            }),
-          )
-          .toBe(true);
-        await expect(p.page).toHaveURL(/#\/config$/);
-      } finally {
-        await releaseDraft();
-      }
-    };
-    await Promise.all([exportAndImport(p.page), releaseOnTransition()]);
+    await rotateBackup(p, releaseDraft);
     await expect
       .poll(async () => {
         const after = await host.deviceId(p.page);

@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { applyPlan } from '../../src/core/plan';
 import { decodeRecord } from '../../src/core/records';
+import { checkConfirmationImport } from './backup-rotation.fixtures';
 import {
   button,
   committedWrite,
   confirm,
   create,
-  deviceId,
   digest,
   draft,
   form,
@@ -33,7 +33,6 @@ import {
   expect,
   expectSyncHealthy,
   expectSyncReady,
-  exportAndImport,
   openPluginIndex,
   openPluginPanel,
   test,
@@ -292,38 +291,17 @@ test('The version changes between status and value reads', async ({ stand }) => 
   await pull(b, planned.key, newValue);
 });
 
-async function watchFirstPollAfterRotation(profile: StandProfile, key: string, originalId: string) {
-  await profile.page.exposeBinding('readCommittedDeviceId', () => deviceId(profile.page));
-  await form(profile).evaluate(
-    (_body, input) => {
-      const origin = PluginAPI.getSyncedDataSaveState;
-      const observed: { result?: unknown } = {};
-      Object.assign(window, { firstRotatedPoll: observed });
-      const { readCommittedDeviceId } = window as unknown as {
-        readCommittedDeviceId(): Promise<string | undefined>;
-      };
-      PluginAPI.getSyncedDataSaveState = async (keys) => {
-        const watching = observed.result === undefined && keys.includes(input.key);
-        const id = watching ? await readCommittedDeviceId() : undefined;
-        const result = await origin(keys);
-        if (id && id !== input.originalId) observed.result ??= result.keys[input.key];
-        return result;
-      };
-    },
-    { key, originalId },
-  );
-  return () =>
-    form(profile).evaluate(
-      () =>
-        (window as unknown as { firstRotatedPoll: { result?: unknown } }).firstRotatedPoll.result,
-    );
-}
-
 test('Import revokes confirmation for identical data', async ({ stand }) => {
   const { a: connected, b } = await pair(stand);
   const initial = await create(connected, 'Before import');
   await confirm(connected, initial);
   await expect.poll(() => draft(form(connected), initial.key)).toBeUndefined();
+  const unsent = await create(connected, 'Unsubmitted change');
+  await confirm(connected, unsent);
+  const reason = 'Local reason left unsubmitted';
+  await button(connected.frame, 'Закрыть запись').click();
+  await connected.frame.getByLabel('Причина закрытия').fill(reason);
+  await expect.poll(() => draft(form(connected), unsent.key)).toMatchObject({ fields: { reason } });
   const a = await openPluginPanel(connected);
   await button(a.frame, 'Before import').click({ timeout: 8_000 });
   const paused = await pauseDraft(form(a), initial.key, 'put');
@@ -333,32 +311,19 @@ test('Import revokes confirmation for identical data', async ({ stand }) => {
     await paused.entered();
     await confirm(a, write);
     await pull(b, write.key, write.value);
-    const oldId = await deviceId(a.page);
-    if (!oldId) throw new Error('Expected the committed client ID before import');
-    const first = await watchFirstPollAfterRotation(a, write.key, oldId);
-    await exportAndImport(a.page);
-    await test.step('Observe the committed client ID rotation', async () => {
-      await expect
-        .poll(async () => {
-          const rotated = await deviceId(a.page);
-          return Boolean(rotated && rotated !== oldId);
-        })
-        .toBe(true);
-    });
-    await test.step('Observe the first post-rotation poll and the unchanged bytes and version', async () => {
-      await expect.poll(first, { timeout: 12_000 }).toEqual({ state: 'unknown' });
-      await expect(a.frame.getByText(saved)).toHaveCount(0);
-      expect(await load(form(a), write.key)).toBe(write.value);
-    });
-    await test.step('Release the queued draft and verify it survives', async () => {
-      await paused.release();
-      await expect.poll(async () => (await paused.read()).outcome).toBe('complete');
-      expect((await paused.read()).deletes).toBe(0);
-      expect((await draft(form(a), write.key))?.fields.statement).toBe(originalValue);
-    });
-    await a.page.close();
-    const imported = (await stand.openPlugin(await a.context.newPage())).locator('body');
-    expect(await load(imported, write.key)).toBe(write.value);
+    const record = decodeRecord(write.key, write.value);
+    if (!record.ok) throw new Error('Expected the committed goal version');
+    const imported = await checkConfirmationImport(
+      stand,
+      a,
+      write,
+      record.value.ver,
+      originalValue,
+      paused,
+    );
+    expect(await load(imported.locator('body'), unsent.key)).toBe(unsent.value);
+    await button(imported, 'Unsubmitted change').click();
+    await expect(imported.getByLabel('Причина закрытия')).toHaveValue(reason);
   } catch (error) {
     await paused.release().catch(() => undefined);
     throw error;

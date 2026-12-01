@@ -151,7 +151,7 @@ export async function snapshot(body: Locator) {
 
 type IdbQuery = { key: string } | 'keys' | 'all';
 
-function idb<T>(body: Locator, database: string, store: string, query: IdbQuery) {
+export function idb<T>(body: Locator, database: string, store: string, query: IdbQuery) {
   const options = { database, store, query };
   return body.evaluate(async (_body, { database, store, query }) => {
     const db = await new Promise<IDBDatabase | undefined>((resolve, reject) => {
