@@ -1,6 +1,7 @@
 import type {
   JournalDraftReportV1,
   JournalProfileBindingV1,
+  JournalProfileCapabilityV1,
   JournalViewApiV1,
 } from '@super-productivity/plugin-api';
 import type { JournalAccess } from '../app/journal-model';
@@ -16,6 +17,7 @@ const unavailable = 'Хранилище дневника недоступно.';
 export function createJournalHost(api: ViewApi) {
   let binding: JournalProfileBindingV1 | undefined;
   let awaitingFirstCapture = false;
+  let firstCaptureScopeClosed = false;
   let capabilityReads = 0;
   let probing: Promise<boolean> | undefined;
   const draftMethods = [
@@ -46,9 +48,16 @@ export function createJournalHost(api: ViewApi) {
     }
   }
 
-  async function syncIsReady() {
+  async function syncIsReady(access: Exclude<JournalAccess, 'ready'>) {
     // Leave the binding change to the full refresh that reads the current journal.
     const result = await api.getJournalProfileCapability?.();
+    if (
+      access === 'memory' &&
+      result?.version === 1 &&
+      result.state === 'closed' &&
+      result.reason !== 'scope'
+    )
+      awaitingFirstCapture = false;
     return (
       result?.version === 1 &&
       result.state === 'ready' &&
@@ -57,9 +66,16 @@ export function createJournalHost(api: ViewApi) {
     );
   }
 
-  async function probeSyncReady() {
-    if (!hasDraftMethods || !hasCaptureMethods || probing || capabilityReads) return false;
-    probing = syncIsReady().catch(() => false);
+  async function probeSyncReady(access: Exclude<JournalAccess, 'ready'>) {
+    if (
+      !hasDraftMethods ||
+      !hasCaptureMethods ||
+      (access === 'memory' && !(awaitingFirstCapture && firstCaptureScopeClosed)) ||
+      probing ||
+      capabilityReads
+    )
+      return false;
+    probing = syncIsReady(access).catch(() => false);
     try {
       return await probing;
     } finally {
@@ -68,7 +84,14 @@ export function createJournalHost(api: ViewApi) {
   }
 
   async function capability(allowFirstCapture = false) {
-    const result = await readCapability();
+    let result: JournalProfileCapabilityV1 | undefined;
+    try {
+      result = await readCapability();
+    } finally {
+      if (allowFirstCapture)
+        firstCaptureScopeClosed =
+          result?.version === 1 && result.state === 'closed' && result.reason === 'scope';
+    }
     if (result?.version !== 1) return;
     if (result.state === 'closed') {
       // The host also reports scope while it verifies the ordinary network return.

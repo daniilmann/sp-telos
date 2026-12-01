@@ -328,16 +328,16 @@ export function createJournalEditor({
   return {
     open,
     refresh,
-    async checkAccess(probe: () => Promise<boolean>) {
+    async checkAccess(probe: (access: Exclude<JournalAccess, 'ready'>) => Promise<boolean>) {
       const form = selected;
       const requested = selection;
       const stamp = readNumber;
       const current = () => !isObsolete(requested) && !leaving && !exitPrompt && selected === form;
-      if (checkingAccess || !form || access !== 'local' || stamp !== displayed || !current())
+      if (checkingAccess || !form || access === 'ready' || stamp !== displayed || !current())
         return;
       checkingAccess = true;
       try {
-        if ((await probe()) && stamp === readNumber && current()) await refresh();
+        if ((await probe(access)) && stamp === readNumber && current()) await refresh();
       } finally {
         checkingAccess = false;
       }
