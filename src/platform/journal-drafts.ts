@@ -5,6 +5,7 @@ import type {
 } from '@super-productivity/plugin-api';
 import type { JournalAccess } from '../app/journal-model';
 import type { JournalFacade } from '../app/journal-delivery';
+import { JOURNAL_ENTRY_PREFIX } from '../core/records';
 import { createDraftStore, type DraftTransactionRunner } from './draft-store';
 import { readJournalWipe, readRecords } from './facade';
 import { send, sendJournalApply } from './iframe-messaging';
@@ -14,6 +15,20 @@ const unavailable = 'Хранилище дневника недоступно.';
 
 export function createJournalHost(api: ViewApi) {
   let binding: JournalProfileBindingV1 | undefined;
+  const draftMethods = [
+    api.openJournalDraftConnection,
+    api.reserveJournalDraftGrant,
+    api.consumeJournalDraftGrant,
+    api.releaseJournalDraftGrant,
+    api.reportJournalDraftGrant,
+  ];
+  const legacy = [
+    api.getJournalProfileCapability,
+    api.getJournalCaptureState,
+    api.getJournalSaveReceipt,
+    ...draftMethods,
+  ].every((method) => method === undefined);
+  const hasDraftMethods = draftMethods.every((method) => typeof method === 'function');
 
   async function capability() {
     const result = await api.getJournalProfileCapability?.();
@@ -23,18 +38,8 @@ export function createJournalHost(api: ViewApi) {
     return undefined;
   }
 
-  function hasDraftMethods() {
-    return Boolean(
-      api.openJournalDraftConnection &&
-      api.reserveJournalDraftGrant &&
-      api.consumeJournalDraftGrant &&
-      api.releaseJournalDraftGrant &&
-      api.reportJournalDraftGrant,
-    );
-  }
-
   async function readAccess(): Promise<JournalAccess> {
-    if (!hasDraftMethods()) return 'memory';
+    if (!hasDraftMethods) return 'memory';
     const admitted = await capability();
     if (!admitted) return 'memory';
     return admitted.sync === 'ready' && api.getJournalCaptureState && api.getJournalSaveReceipt
@@ -49,6 +54,8 @@ export function createJournalHost(api: ViewApi) {
   }
 
   const runTransaction: DraftTransactionRunner = async (operation, run) => {
+    if (!hasDraftMethods) throw new Error(unavailable);
+    // Both sync modes allow local grants. A closed scope cannot attest local ownership.
     const admitted = await currentBinding();
     const connection = await api.openJournalDraftConnection?.(admitted);
     if (!connection) throw new Error(unavailable);
@@ -106,10 +113,12 @@ export function createJournalHost(api: ViewApi) {
     },
   };
 
+  const drafts = createDraftStore(undefined, runTransaction);
   return {
     facade,
-    drafts: createDraftStore(undefined, runTransaction),
+    drafts,
+    knownDrafts: legacy ? createDraftStore() : drafts,
+    includesWipeDraft: (key: string) => !legacy || !key.startsWith(JOURNAL_ENTRY_PREFIX),
     readAccess,
-    hasProfileApi: Boolean(api.getJournalProfileCapability),
   };
 }

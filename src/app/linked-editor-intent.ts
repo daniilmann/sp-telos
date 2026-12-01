@@ -209,6 +209,7 @@ async function readEditor(
     readOnly: Boolean(reason),
     readOnlyReason: reason,
     ...(intent && { intent }),
+    ...(intent && draft && { draftStamp: { at: draft.at, ...draftId(draft) } }),
     status: intent ? 'changed' : undefined,
     message: reason ?? (intent ? localMessage : undefined),
   };
@@ -297,11 +298,16 @@ export function editorDraft(
   handoffVer?: string,
 ): GoalDraft {
   return {
-    at,
+    at: view.draftStamp?.at ?? at,
+    ...draftId(view.draftStamp),
     ...(handoffVer && { handoffVer }),
     baseVer: view.baseVer,
     fields: { ...intent.fields, action: intent.action },
   };
+}
+
+function draftId(draft?: Pick<Draft, 'intentId'>) {
+  return draft?.intentId === undefined ? {} : { intentId: draft.intentId };
 }
 
 export interface DraftConfirmation {

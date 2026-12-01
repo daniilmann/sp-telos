@@ -9,10 +9,9 @@ import { resolveLinkedReferences, type LinkedReferences } from './app/initiative
 import { createJournalEditor, type JournalViewState } from './app/journal-editor';
 import { journalReferenceOptions } from './app/journal-model';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
-import { isRecordKeyOfKind, JOURNAL_ENTRY_PREFIX, WIPE_KEY } from './core/records';
+import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import type { BaseReferences } from './platform/base-references';
 import { draftWipeFor } from './platform/draft-wipe';
-import { createDraftStore } from './platform/draft-store';
 import {
   createHostFacade,
   enumerationTimeout,
@@ -100,14 +99,17 @@ function View() {
     let observedWipeRead = 0;
     let observedWipe: string | undefined;
     const journalHost = createJournalHost(PluginAPI);
-    const drafts = journalHost.hasProfileApi ? journalHost.drafts : createDraftStore();
+    const drafts = journalHost.knownDrafts;
     const wipe = draftWipeFor(drafts, {
       observedByView: true,
       active: viewActive,
-      include: (key) => journalHost.hasProfileApi || !key.startsWith(JOURNAL_ENTRY_PREFIX),
+      include: journalHost.includesWipeDraft,
       protectedKey: (key) => journal.protectsDraft(key),
       onChange() {
-        if (active) setWipeState({ view: wipe.view(), keys: wipe.keys() });
+        if (active) {
+          setWipeState({ view: wipe.view(), keys: wipe.keys() });
+          showJournalEditor();
+        }
       },
       onRemoved(key, draft) {
         if (!active) return;

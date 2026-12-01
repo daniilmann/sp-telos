@@ -201,7 +201,7 @@ export function createGoalEditor({
     if (intent.action === 'close' || intent.action === 'revise') cancelScheduledSave();
     invalidate();
     dirty = true;
-    update({ ...updatedInput, intent });
+    update({ ...updatedInput, intent, draftStamp: { at: now(), intentId: newId() } });
     storeDraft();
     scheduleSave();
     return true;

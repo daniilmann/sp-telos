@@ -1,0 +1,222 @@
+import type {
+  JournalDraftConnectionV1,
+  JournalDraftGrantV1,
+  JournalDraftOperationV1,
+  JournalProfileBindingV1,
+  JournalProfileCapabilityV1,
+  JournalViewApiV1,
+} from '@super-productivity/plugin-api';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createJournalEditor } from '../../src/app/journal-editor';
+import { EMPTY_STATE } from '../../src/core/plan';
+import { createDraftStore } from '../../src/platform/draft-store';
+import { draftWipeFor } from '../../src/platform/draft-wipe';
+import { createJournalHost } from '../../src/platform/journal-drafts';
+import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
+import { createJournalHost as createJournalFacade } from '../fakes/journal-editor-facade';
+
+vi.mock('../../src/platform/iframe-messaging', () => ({
+  send: vi.fn(),
+  sendJournalApply: vi.fn(),
+}));
+
+const binding = 'binding' as JournalProfileBindingV1;
+const connection = 'connection' as JournalDraftConnectionV1;
+const id = '10000000-0000-4000-8000-000000000001';
+const goalKey = `annual-goal:${id}`;
+const krKey = `kr:${id}`;
+const journalKey = `journal-entry:${id}`;
+const databaseName = 'sp-telos-drafts';
+const goal = { fields: { action: 'edit', statement: 'Черновик цели' }, baseVer: 'absent', at: 1 };
+const kr = { ...goal, fields: { action: 'edit', statement: 'Черновик КР' } };
+const journal = { ...goal, fields: { text: 'Прежний текст' }, intentId: id };
+const wipeVer = '10000000-0000-4000-8000-000000000002';
+const ready = { version: 1, state: 'ready', binding, sync: 'paused' } as const;
+
+function fixture() {
+  const database = createFakeDraftDatabase();
+  const disk = () => database.committedRows(databaseName);
+  async function commit<T>(work: Promise<T>) {
+    await vi.advanceTimersByTimeAsync(0);
+    for (const transaction of database.mutations) {
+      if (transaction.finished) continue;
+      while (transaction.pendingKeys.length) {
+        transaction.succeedRequest();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      transaction.complete();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    return await work;
+  }
+  async function seed() {
+    const drafts = createDraftStore(database.factory);
+    drafts.write(goalKey, goal);
+    drafts.write(krKey, kr);
+    drafts.write(journalKey, journal);
+    expect(await commit(drafts.flush())).toEqual({ ok: true });
+  }
+  return { database, disk, commit, seed };
+}
+
+function v1Host(factory: Pick<IDBFactory, 'open'>, current: () => JournalProfileCapabilityV1) {
+  let db: IDBDatabase | undefined;
+  const reservations = new Map<JournalDraftGrantV1, JournalDraftOperationV1>();
+  let nextGrant = 0;
+  const getJournalCaptureState = vi.fn<JournalViewApiV1['getJournalCaptureState']>();
+  const getJournalSaveReceipt = vi.fn<JournalViewApiV1['getJournalSaveReceipt']>();
+  const api = {
+    getJournalProfileCapability: () => Promise.resolve(current()),
+    async openJournalDraftConnection(admitted) {
+      expect(admitted).toBe(binding);
+      expect(current()).toEqual(ready);
+      db ??= await new Promise<IDBDatabase>((resolve) => {
+        const opening = factory.open(databaseName);
+        opening.onsuccess = () => {
+          resolve(opening.result);
+        };
+      });
+      return connection;
+    },
+    reserveJournalDraftGrant: vi.fn<JournalViewApiV1['reserveJournalDraftGrant']>(
+      (admitted, opened, next) => {
+        expect(admitted).toBe(binding);
+        expect(opened).toBe(connection);
+        const grant = `grant-${String(++nextGrant)}` as JournalDraftGrantV1;
+        reservations.set(grant, next);
+        return Promise.resolve(grant);
+      },
+    ),
+    consumeJournalDraftGrant(admitted, reserved) {
+      expect(admitted).toBe(binding);
+      const next = reservations.get(reserved);
+      reservations.delete(reserved);
+      if (!db || !next || current().state !== 'ready') return null;
+      const reads = ['read', 'list', 'wipe-snapshot'];
+      return db.transaction('drafts', reads.includes(next.kind) ? 'readonly' : 'readwrite');
+    },
+    releaseJournalDraftGrant: vi.fn<JournalViewApiV1['releaseJournalDraftGrant']>(() =>
+      Promise.resolve('settled'),
+    ),
+    reportJournalDraftGrant: vi.fn<JournalViewApiV1['reportJournalDraftGrant']>(() =>
+      Promise.resolve('settled'),
+    ),
+    getJournalCaptureState,
+    getJournalSaveReceipt,
+  } satisfies JournalViewApiV1;
+  return api;
+}
+
+beforeEach(() => vi.useFakeTimers({ now: 1 }));
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it('uses V1 grants for existing local drafts and wipe when sync is paused', async () => {
+  const { database, commit, disk, seed } = fixture();
+  await seed();
+  const open = vi.fn(database.factory.open);
+  vi.stubGlobal('indexedDB', { open });
+  const api = v1Host(database.factory, () => ready);
+  const host = createJournalHost(api);
+  expect(await host.readAccess()).toBe('local');
+  const drafts = host.knownDrafts;
+  expect(await drafts.read(goalKey)).toMatchObject({ value: goal, failed: false });
+  expect(await drafts.read(krKey)).toMatchObject({ value: kr, failed: false });
+  const newer = { ...goal, fields: { ...goal.fields, statement: 'Правка без SuperSync' } };
+  const revised = { ...kr, fields: { ...kr.fields, statement: 'КР без SuperSync' } };
+  drafts.write(goalKey, newer);
+  drafts.write(krKey, revised);
+  expect(await commit(drafts.flush())).toEqual({ ok: true });
+  expect(disk().get(goalKey)).toEqual(newer);
+  expect(disk().get(krKey)).toEqual(revised);
+
+  const wipe = draftWipeFor(drafts, { include: host.includesWipeDraft });
+  await wipe.observe(wipeVer);
+  expect(wipe.view()).toMatchObject({ phase: 'question', count: 3 });
+  await commit(wipe.answer('keep'));
+  expect(disk().get(krKey)).toEqual(revised);
+  expect(await drafts.readWipeVersion()).toBe(wipeVer);
+  expect(open).not.toHaveBeenCalled();
+  expect(api.reserveJournalDraftGrant).toHaveBeenCalledWith(binding, connection, {
+    kind: 'wipe-snapshot',
+  });
+  expect(api.reserveJournalDraftGrant).toHaveBeenCalledWith(binding, connection, {
+    kind: 'wipe-mark',
+    key: 'meta:last-handled-wipe',
+  });
+  expect(api.getJournalCaptureState).not.toHaveBeenCalled();
+  expect(api.getJournalSaveReceipt).not.toHaveBeenCalled();
+});
+
+it.each(['ownership', 'scope', 'transition'] as const)(
+  'has zero direct opens for the closed %s capability, including after an admitted read',
+  async (reason) => {
+    const { database, disk, seed } = fixture();
+    await seed();
+    const open = vi.fn(database.factory.open);
+    vi.stubGlobal('indexedDB', { open });
+    let mode: JournalProfileCapabilityV1 = { version: 1, state: 'closed', reason };
+    const api = v1Host(database.factory, () => mode);
+    const host = createJournalHost(api);
+    const drafts = host.knownDrafts;
+    expect(await host.readAccess()).toBe('memory');
+    expect(await drafts.list()).toEqual({ failed: true, keys: [] });
+
+    mode = ready;
+    expect(await drafts.read(goalKey)).toMatchObject({ value: goal, failed: false });
+    api.reserveJournalDraftGrant.mockClear();
+    mode = { version: 1, state: 'closed', reason };
+    drafts.write(goalKey, { ...goal, fields: { statement: 'Ввод в закрытом виде' } });
+    expect(await drafts.flush()).toMatchObject({ ok: false, reason: 'failed' });
+    await expect(drafts.markWipeHandled(undefined, wipeVer)).rejects.toThrow();
+    expect((await drafts.read(goalKey)).value?.fields.statement).toBe('Ввод в закрытом виде');
+    expect(disk().get(goalKey)).toEqual(goal);
+    expect(disk().get('meta:last-handled-wipe')).toBeUndefined();
+    expect(api.reserveJournalDraftGrant).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  },
+);
+
+it('does not open the legacy store for an incomplete V1 surface', async () => {
+  const { database } = fixture();
+  const open = vi.fn(database.factory.open);
+  vi.stubGlobal('indexedDB', { open });
+  const openJournalDraftConnection = vi.fn(() => Promise.resolve(connection));
+  const host = createJournalHost({ openJournalDraftConnection });
+  expect(await host.knownDrafts.list()).toEqual({ failed: true, keys: [] });
+  expect(open).not.toHaveBeenCalled();
+  expect(openJournalDraftConnection).not.toHaveBeenCalled();
+});
+
+it('keeps the old host wipe for Goal/KR and confines journal input to memory', async () => {
+  const { database, commit, disk, seed } = fixture();
+  await seed();
+  vi.stubGlobal('indexedDB', database.factory);
+  const host = createJournalHost({});
+  const drafts = host.knownDrafts;
+  expect(await drafts.read(goalKey)).toMatchObject({ value: goal, failed: false });
+  expect(await drafts.read(krKey)).toMatchObject({ value: kr, failed: false });
+  const wipe = draftWipeFor(drafts, { include: host.includesWipeDraft });
+  await wipe.observe(wipeVer);
+  expect(wipe.keys()).toEqual([goalKey, krKey]);
+  await commit(wipe.answer('delete'));
+  expect(disk().has(goalKey)).toBe(false);
+  expect(disk().has(krKey)).toBe(false);
+  expect(disk().get(journalKey)).toEqual(journal);
+  expect(await drafts.readWipeVersion()).toBe(wipeVer);
+
+  const { facade } = createJournalFacade(EMPTY_STATE);
+  const editor = createJournalEditor({ ...host, facade, now: Date.now, newId: () => id });
+  await editor.open();
+  editor.input({ text: 'Текст открытого окна' });
+  await editor.save();
+  expect(editor.view()).toMatchObject({
+    access: 'memory',
+    entry: { text: 'Текст открытого окна' },
+  });
+  expect(disk().get(journalKey)).toEqual(journal);
+  expect(facade.submit).not.toHaveBeenCalled();
+  editor.close();
+});

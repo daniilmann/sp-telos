@@ -150,18 +150,18 @@ export function createJournalAutosave({
     form.stopReceipt = undefined;
   }
 
-  function run(form: JournalSession, explicit: boolean): Promise<void> {
+  function run(form: JournalSession, explicit: boolean, deletion?: Deletion): Promise<void> {
     if (form.preparing) return form.preparing;
     if (form.attempt || !mayPrepare(form)) return Promise.resolve();
-    const next = (form.lastSent ?? -Infinity) + EDIT_INTERVAL_MS;
-    if (now() < next) {
+    if (!deletion && now() < (form.lastSent ?? -Infinity) + EDIT_INTERVAL_MS) {
       if (explicit) form.manual = true;
       schedule();
       return Promise.resolve();
     }
     takeDue(form);
     form.manual = undefined;
-    const pending = prepare(form, explicit, form.deletion)
+    form.deletion = deletion;
+    const pending = prepare(form, explicit, deletion)
       .catch(() => {
         form.message = 'Не удалось подготовить сохранение дневника.';
       })
@@ -218,7 +218,7 @@ export function createJournalAutosave({
         !(await forms.verifyDraft(form, intended)))
     )
       return;
-    if (!mayPrepare(form) || (!deletion && form.draft !== intended)) return;
+    if (!mayPrepare(form) || form.draft !== (deletion ? deletion.draft : intended)) return;
     const expectedWipe = deletion ? fresh.wipe : intended?.expectedWipe;
     if (expectedWipe === undefined) return;
     await submit(
@@ -283,7 +283,7 @@ export function createJournalAutosave({
           if (owns(form, attempt)) {
             form.lastApplied = { write: plan.write, wipe: expectedWipe };
             void accepted(form, attempt, plan, sent, deletion).catch(() => {
-              if (owns(form, attempt)) form.attempt = undefined;
+              if (owns(form, attempt)) form.attempt = form.deletion = undefined;
               form.message = localFailure;
               onChange();
             });
@@ -378,6 +378,18 @@ export function createJournalAutosave({
     await run(form, true);
   }
 
+  function canDelete(form: JournalSession) {
+    return (
+      mayPrepare(form) &&
+      form.observed !== undefined &&
+      !form.issue &&
+      !form.conflict &&
+      access() === 'ready' &&
+      !form.preparing &&
+      !form.attempt
+    );
+  }
+
   return {
     input,
     save,
@@ -389,10 +401,8 @@ export function createJournalAutosave({
     },
     removeEntry: async () => {
       const form = selected();
-      if (!form?.observed || form.deletion || form.attempt || form.preparing) return;
-      form.deletion = { ver: form.observed.ver, draft: form.draft };
-      onChange();
-      await run(form, true);
+      if (!form?.observed || !canDelete(form)) return;
+      await run(form, true, { ver: form.observed.ver, draft: form.draft });
     },
     saveWithoutNewLink: async () => {
       const form = selected();
@@ -400,16 +410,7 @@ export function createJournalAutosave({
       input({ text: form.draft.fields.text, link: form.observed?.link });
       await save();
     },
-    canDelete(form: JournalSession) {
-      return Boolean(
-        form.observed &&
-        !form.issue &&
-        !form.conflict &&
-        access() === 'ready' &&
-        !form.preparing &&
-        (!form.attempt || form.deletion),
-      );
-    },
+    canDelete,
     canRetry(form: JournalSession) {
       return Boolean(
         form.rejected ||

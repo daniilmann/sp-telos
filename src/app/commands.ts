@@ -329,6 +329,7 @@ export interface EditorView {
   readonly key: string;
   readonly baseVer: string;
   readonly intent: GoalIntent;
+  readonly draftStamp?: Pick<Draft, 'at' | 'intentId'> | undefined;
   readonly record?: EditorRecord | undefined;
   readonly source?: string | undefined;
   readonly readOnlyReason?: string | undefined;
@@ -401,6 +402,7 @@ export function afterDraftDiscard(record?: EditorRecord, source?: string): Parti
   return {
     record,
     intent: editorIntent(record, source),
+    draftStamp: undefined,
     baseVer: record?.ver ?? absent,
     draftChoices: undefined,
     awaitingRetry: false,

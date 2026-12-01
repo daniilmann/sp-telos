@@ -51,15 +51,14 @@ export function createDraftWipe(ports: Ports, onChange?: () => void) {
     onChange?.();
   }
 
-  async function read(ver: string, failure?: Operation, outdated = false) {
+  async function read(ver: string, failure?: Operation) {
     const turn = revision;
     try {
       const current = await ports.readSnapshot();
       if (revision !== turn) return;
       snapshot = current;
       if (failure) show({ phase: 'error', operation: failure });
-      else if (current.handledVer === ver || outdated || !current.rows.length)
-        show({ phase: 'idle' });
+      else if (current.handledVer === ver || !current.rows.length) show({ phase: 'idle' });
       else show({ phase: 'question', ver, count: current.rows.length });
     } catch {
       if (revision === turn) show({ phase: 'error', operation: failure ?? 'read' });
@@ -111,7 +110,7 @@ export function createDraftWipe(ports: Ports, onChange?: () => void) {
           );
           if (!currentTurn()) return;
           if (result === 'stale') {
-            await read(ver, undefined, true);
+            await read(ver);
             return;
           }
         }
@@ -121,7 +120,7 @@ export function createDraftWipe(ports: Ports, onChange?: () => void) {
       const result = await ports.markHandled(ver, handledVer);
       if (!currentTurn()) return;
       if (result === 'stale') {
-        await read(ver, undefined, true);
+        await read(ver);
         return;
       }
       snapshot = { handledVer: ver, rows: [] };
