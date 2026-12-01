@@ -64,6 +64,26 @@ export async function rotateBackup(
   return 'v1';
 }
 
+export async function resumeVerifiedBackup(page: Page) {
+  await page.locator('button.sync-btn').click({ button: 'right' });
+  await page
+    .locator('dialog-sync-cfg:visible')
+    .getByRole('button', { name: 'Confirm backup and resume sync', exact: true })
+    .click();
+  const datasetChoice = page.getByRole('dialog', { name: 'This device already has data' });
+  const synced = page.locator(
+    'body:not(:has(mat-dialog-container)) button.sync-btn[data-sync-confirmation="remote"]:not(.is-in-progress)',
+  );
+  await expect(datasetChoice.or(synced)).toBeVisible({ timeout: 60_000 });
+  if (await datasetChoice.isVisible()) {
+    await expect(
+      datasetChoice.getByRole('radio', { name: /use my account's tasks/i }),
+    ).toBeChecked();
+    await datasetChoice.getByRole('button', { name: 'Continue', exact: true }).click();
+  }
+  await expect(synced).toBeVisible({ timeout: 60_000 });
+}
+
 async function watchFirstPollAfterRotation(profile: StandProfile, key: string, originalId: string) {
   await profile.page.exposeBinding('readCommittedDeviceId', () => deviceId(profile.page));
   return profile.frame.owner().evaluateHandle(

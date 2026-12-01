@@ -5,6 +5,7 @@ import type { Task } from '@super-productivity/plugin-api';
 import { EDIT_INTERVAL_MS } from '../../src/app/commands';
 import { canonicalJson, WIPE_KEY } from '../../src/core/records';
 import { WIPE_VERSION_KEY } from '../../src/platform/draft-wipe';
+import { resumeVerifiedBackup } from './backup-rotation.fixtures';
 import * as native from './initiative-task.fixtures';
 import * as journal from './journal-observations.fixtures';
 import type { Write } from './journal-observations.fixtures';
@@ -408,7 +409,8 @@ test('Recover journal input without assistant access', async ({ stand, pluginZip
   } finally {
     await hold.release();
   }
-  await stand.connectSync(author);
+  await config(author);
+  await resumeVerifiedBackup(author.page);
   author.frame = await stand.openPlugin(author.page);
   await open(author);
   await wipe(author, reader);
