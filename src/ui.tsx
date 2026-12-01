@@ -360,8 +360,8 @@ function View() {
     });
     void load(true);
     const draftWatch = setInterval(() => {
-      void editor.checkDraft();
-      void measurements.checkDraft();
+      for (const draftEditor of [editor, measurements]) void draftEditor.checkDraft();
+      if (journalVisible) void journal.checkAccess(journalHost.probeSyncReady);
     }, 500);
     return () => {
       active = false;

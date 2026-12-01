@@ -47,6 +47,7 @@ export function createJournalEditor({
   let listed: Awaited<ReturnType<typeof forms.list>> = { rows: [], failed: false };
   let selected: JournalSession | undefined;
   let access: JournalAccess = readAccess ? 'memory' : 'ready';
+  let checkingAccess = false;
   let opening = false;
   let leaving = false;
   let exitPrompt = false;
@@ -109,11 +110,11 @@ export function createJournalEditor({
   }
 
   async function refresh() {
-    const key = selected?.key;
-    const fresh = await read(key);
-    if (closed || fresh.stamp !== displayed) return;
     const form = selected;
-    if (form && form.key === key) {
+    const requested = selection;
+    const fresh = await read(form?.key);
+    if (closed || fresh.stamp !== displayed) return;
+    if (form && selected === form && selection === requested && !leaving) {
       forms.observe(form, fresh.state, fresh.wipe, Boolean(form.attempt));
       if (fresh.availability !== 'memory' && form.memory && form.draft)
         autosave.persist(form, form.draft);
@@ -324,19 +325,23 @@ export function createJournalEditor({
     }
   }
 
-  function viewEntry(form: JournalSession) {
-    const fields = form.draft?.fields ?? form.observed;
-    return {
-      key: form.key,
-      text: fields?.text ?? '',
-      link: fields?.link,
-      createdAt: form.createdAt,
-    };
-  }
-
   return {
     open,
     refresh,
+    async checkAccess(probe: () => Promise<boolean>) {
+      const form = selected;
+      const requested = selection;
+      const stamp = readNumber;
+      const current = () => !isObsolete(requested) && !leaving && !exitPrompt && selected === form;
+      if (checkingAccess || !form || access !== 'local' || stamp !== displayed || !current())
+        return;
+      checkingAccess = true;
+      try {
+        if ((await probe()) && stamp === readNumber && current()) await refresh();
+      } finally {
+        checkingAccess = false;
+      }
+    },
     refreshDrafts,
     input: autosave.input,
     save: autosave.save,
@@ -377,18 +382,13 @@ export function createJournalEditor({
       sessions.clear();
     },
     view() {
-      const draftRows = new Map(listed.rows.map((row) => [row.key, row]));
-      for (const session of sessions.values()) {
-        if (session.draft)
-          draftRows.set(session.key, { key: session.key, ...session.draft.fields });
-      }
       const form = selected;
       const conflict = form?.issue ? undefined : form?.conflict;
       const canDelete = form && autosave.canDelete(form);
       return {
-        entry: form && viewEntry(form),
+        entry: form && forms.viewEntry(form),
         entries,
-        drafts: [...draftRows.values()],
+        drafts: forms.draftRows(listed.rows, sessions.values()),
         local: form?.local ?? ('idle' as const),
         delivery: form?.delivery ?? { state: 'changed' as const },
         delivered: form?.delivered ?? false,

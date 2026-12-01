@@ -162,6 +162,25 @@ export function createJournalForms(
     edit,
     write,
     flush,
+    viewEntry(form: JournalForm) {
+      const fields = form.draft?.fields ?? form.observed;
+      return {
+        key: form.key,
+        text: fields?.text ?? '',
+        link: fields?.link,
+        createdAt: form.createdAt,
+      };
+    },
+    draftRows(
+      listed: readonly ({ key: string } & JournalDraft['fields'])[],
+      forms: Iterable<JournalForm>,
+    ) {
+      const rows = new Map(listed.map((row) => [row.key, row]));
+      for (const form of forms) {
+        if (form.draft) rows.set(form.key, { key: form.key, ...form.draft.fields });
+      }
+      return [...rows.values()];
+    },
     async load(
       key: string,
       snapshot: ReadSnapshot,

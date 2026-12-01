@@ -16,6 +16,8 @@ const unavailable = 'Хранилище дневника недоступно.';
 export function createJournalHost(api: ViewApi) {
   let binding: JournalProfileBindingV1 | undefined;
   let awaitingFirstCapture = false;
+  let capabilityReads = 0;
+  let probing: Promise<boolean> | undefined;
   const draftMethods = [
     api.openJournalDraftConnection,
     api.reserveJournalDraftGrant,
@@ -34,8 +36,39 @@ export function createJournalHost(api: ViewApi) {
     typeof api.getJournalCaptureState === 'function' &&
     typeof api.getJournalSaveReceipt === 'function';
 
-  async function capability(allowFirstCapture = false) {
+  async function readCapability() {
+    ++capabilityReads;
+    try {
+      if (probing) await probing;
+      return await api.getJournalProfileCapability?.();
+    } finally {
+      --capabilityReads;
+    }
+  }
+
+  async function syncIsReady() {
+    // Leave the binding change to the full refresh that reads the current journal.
     const result = await api.getJournalProfileCapability?.();
+    return (
+      result?.version === 1 &&
+      result.state === 'ready' &&
+      result.sync === 'ready' &&
+      (result.binding === binding || awaitingFirstCapture)
+    );
+  }
+
+  async function probeSyncReady() {
+    if (!hasDraftMethods || !hasCaptureMethods || probing || capabilityReads) return false;
+    probing = syncIsReady().catch(() => false);
+    try {
+      return await probing;
+    } finally {
+      probing = undefined;
+    }
+  }
+
+  async function capability(allowFirstCapture = false) {
+    const result = await readCapability();
     if (result?.version !== 1) return;
     if (result.state === 'closed') {
       // The host also reports scope while it verifies the ordinary network return.
@@ -135,5 +168,6 @@ export function createJournalHost(api: ViewApi) {
     knownDrafts: legacy ? createDraftStore() : drafts,
     includesWipeDraft: (key: string) => !legacy || !key.startsWith(JOURNAL_ENTRY_PREFIX),
     readAccess,
+    probeSyncReady,
   };
 }
