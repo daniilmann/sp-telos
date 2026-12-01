@@ -56,6 +56,8 @@ export function createWeeklyDraftProbe(
         guard.addEventListener('abort', cancel);
         try {
           const store = transaction.objectStore(storeName);
+          // get() also returns undefined for a stored value. This request runs before get().
+          const storedKey = store.getKey(key);
           const stored: IDBRequest<unknown> = store.get(key);
           let inspecting = false;
           stored.onsuccess = () => {
@@ -65,7 +67,7 @@ export function createWeeklyDraftProbe(
                 return;
               }
               if (!ownsKey()) inspected({ kind: 'different' });
-              else if (stored.result === undefined) inspected({ kind: 'absent' });
+              else if (storedKey.result === undefined) inspected({ kind: 'absent' });
               else if (!matches(stored.result)) inspected({ kind: 'different' });
               else {
                 inspecting = true;
@@ -99,6 +101,5 @@ export function createWeeklyDraftProbe(
         throw error;
       });
     });
-    return undefined;
   };
 }

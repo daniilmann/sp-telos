@@ -1,3 +1,4 @@
+import { canonicalJson } from '../core/records';
 import type { Draft } from './draft-store';
 
 const BYTE_LIMIT = 1024 * 1024;
@@ -53,6 +54,10 @@ export function isDraft(value: unknown): value is Draft {
     'at' in value &&
     typeof value.at === 'number'
   );
+}
+
+export function matchesExactDraft(row: unknown, expected: Draft): boolean {
+  return isDraft(row) && row.at === expected.at && canonicalJson(row) === canonicalJson(expected);
 }
 
 export function claimDraft(

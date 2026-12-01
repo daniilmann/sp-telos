@@ -1,5 +1,5 @@
 import { canonicalJson } from '../core/records';
-import { claimDraft, isDraft, putDraft } from './draft-store-put';
+import { claimDraft, isDraft, matchesExactDraft, putDraft } from './draft-store-put';
 import { createWeeklyDraftProbe, type WeeklyRemoval } from './draft-store-weekly-removal';
 
 const DATABASE_NAME = 'sp-telos-drafts';
@@ -141,11 +141,9 @@ function mutate(
     const store = transaction.objectStore(STORE_NAME);
     const matches = (stored: unknown) =>
       condition !== undefined &&
-      isDraft(stored) &&
       (condition.matchTime
-        ? stored.at === condition.expected.at &&
-          canonicalJson(stored) === canonicalJson(condition.expected)
-        : sameDraft(stored, condition.expected)) &&
+        ? matchesExactDraft(stored, condition.expected)
+        : isDraft(stored) && sameDraft(stored, condition.expected)) &&
       applicable();
     if (value === undefined && condition) {
       const stored: IDBRequest<unknown> = store.get(key);
@@ -410,8 +408,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
         current,
         signal,
         isFree: () => !pending.has(key) && !claims.has(key),
-        matches: (stored) =>
-          isDraft(stored) && stored.at === original.at && sameDraft(stored, original),
+        matches: (stored) => matchesExactDraft(stored, original),
         enqueue: (weekly) => {
           enqueue(key, undefined, undefined, weekly);
         },
