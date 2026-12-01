@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   JournalDraftConnectionV1,
   JournalDraftGrantV1,
@@ -13,7 +14,10 @@ import { createDraftStore } from '../../src/platform/draft-store';
 import { draftWipeFor } from '../../src/platform/draft-wipe';
 import { createJournalHost } from '../../src/platform/journal-drafts';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
-import { createJournalHost as createJournalFacade } from '../fakes/journal-editor-facade';
+import {
+  createJournalHost as createJournalFacade,
+  journalWriteRecord,
+} from '../fakes/journal-editor-facade';
 
 vi.mock('../../src/platform/iframe-messaging', () => ({
   send: vi.fn(),
@@ -21,7 +25,7 @@ vi.mock('../../src/platform/iframe-messaging', () => ({
 }));
 
 const binding = 'binding' as JournalProfileBindingV1;
-const connection = 'connection' as JournalDraftConnectionV1;
+const connection = 'connection-binding' as JournalDraftConnectionV1;
 const id = '10000000-0000-4000-8000-000000000001';
 const goalKey = `annual-goal:${id}`;
 const krKey = `kr:${id}`;
@@ -60,40 +64,54 @@ function fixture() {
 }
 
 function v1Host(factory: Pick<IDBFactory, 'open'>, current: () => JournalProfileCapabilityV1) {
-  let db: IDBDatabase | undefined;
-  const reservations = new Map<JournalDraftGrantV1, JournalDraftOperationV1>();
+  const databases = new Map<JournalProfileBindingV1, Promise<IDBDatabase>>();
+  const reservations = new Map<
+    JournalDraftGrantV1,
+    { binding: JournalProfileBindingV1; operation: JournalDraftOperationV1; db: IDBDatabase }
+  >();
   let nextGrant = 0;
+  function isAdmitted(admitted: JournalProfileBindingV1) {
+    const capability = current();
+    return capability.state === 'ready' && capability.binding === admitted;
+  }
   const getJournalCaptureState = vi.fn<JournalViewApiV1['getJournalCaptureState']>();
   const getJournalSaveReceipt = vi.fn<JournalViewApiV1['getJournalSaveReceipt']>();
   const api = {
     getJournalProfileCapability: () => Promise.resolve(current()),
     async openJournalDraftConnection(admitted) {
-      expect(admitted).toBe(binding);
-      expect(current()).toEqual(ready);
-      db ??= await new Promise<IDBDatabase>((resolve) => {
+      if (!isAdmitted(admitted)) return null;
+      if (!databases.has(admitted)) {
         const opening = factory.open(databaseName);
-        opening.onsuccess = () => {
-          resolve(opening.result);
-        };
-      });
-      return connection;
+        databases.set(
+          admitted,
+          new Promise<IDBDatabase>((resolve) => {
+            opening.onsuccess = () => {
+              resolve(opening.result);
+            };
+          }),
+        );
+      }
+      await databases.get(admitted);
+      return isAdmitted(admitted) ? (`connection-${admitted}` as JournalDraftConnectionV1) : null;
     },
     reserveJournalDraftGrant: vi.fn<JournalViewApiV1['reserveJournalDraftGrant']>(
-      (admitted, opened, next) => {
-        expect(admitted).toBe(binding);
-        expect(opened).toBe(connection);
+      async (admitted, opened, operation) => {
+        const db = await databases.get(admitted);
+        if (!db || !isAdmitted(admitted) || opened !== `connection-${admitted}`) return null;
         const grant = `grant-${String(++nextGrant)}` as JournalDraftGrantV1;
-        reservations.set(grant, next);
-        return Promise.resolve(grant);
+        reservations.set(grant, { binding: admitted, operation, db });
+        return grant;
       },
     ),
     consumeJournalDraftGrant(admitted, reserved) {
-      expect(admitted).toBe(binding);
       const next = reservations.get(reserved);
+      if (!next || next.binding !== admitted || !isAdmitted(admitted)) return null;
       reservations.delete(reserved);
-      if (!db || !next || current().state !== 'ready') return null;
       const reads = ['read', 'list', 'wipe-snapshot'];
-      return db.transaction('drafts', reads.includes(next.kind) ? 'readonly' : 'readwrite');
+      return next.db.transaction(
+        'drafts',
+        reads.includes(next.operation.kind) ? 'readonly' : 'readwrite',
+      );
     },
     releaseJournalDraftGrant: vi.fn<JournalViewApiV1['releaseJournalDraftGrant']>(() =>
       Promise.resolve('settled'),
@@ -148,6 +166,41 @@ it('uses V1 grants for existing local drafts and wipe when sync is paused', asyn
   });
   expect(api.getJournalCaptureState).not.toHaveBeenCalled();
   expect(api.getJournalSaveReceipt).not.toHaveBeenCalled();
+});
+
+it('saves the next input in the same journal document after its first sync admission', async () => {
+  const { database, commit, disk, seed } = fixture();
+  await seed();
+  let mode: JournalProfileCapabilityV1 = ready;
+  const host = createJournalHost(v1Host(database.factory, () => mode));
+  const { facade } = createJournalFacade(EMPTY_STATE);
+  const editor = createJournalEditor({ ...host, facade, now: Date.now, newId: randomUUID });
+
+  await editor.open();
+  const key = editor.view().entry!.key;
+  const localText = '  Локальный ввод\nВторая строка  ';
+  editor.input({ text: localText });
+  expect(await commit(host.drafts.flush())).toEqual({ ok: true });
+  expect(editor.view()).toMatchObject({ access: 'local', entry: { key, text: localText } });
+  expect(disk().get(key)).toMatchObject({ fields: { text: localText } });
+  expect(facade.submit).not.toHaveBeenCalled();
+
+  mode = { ...ready, binding: 'sync-binding' as JournalProfileBindingV1, sync: 'ready' };
+  await editor.refresh();
+  expect(editor.view().entry).toMatchObject({ key, text: localText });
+  expect.soft(editor.view().access).toBe('ready');
+
+  const nextText = `${localText}\nСледующий ввод 🙂`;
+  editor.input({ text: nextText });
+  await commit(host.drafts.flush());
+  expect.soft(disk().get(key)).toMatchObject({ fields: { text: nextText } });
+  await commit(editor.save());
+  const writes = facade.submit.mock.calls.flatMap(([command]) => command.plan.writes);
+  editor.close();
+
+  expect(facade.submit).toHaveBeenCalledOnce();
+  expect(writes).toEqual([expect.objectContaining({ key, base: 'absent' })]);
+  expect(journalWriteRecord(writes[0]!)).toMatchObject({ text: nextText });
 });
 
 it.each(['ownership', 'scope', 'transition'] as const)(
