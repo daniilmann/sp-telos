@@ -151,39 +151,40 @@ export async function snapshot(body: Locator) {
   }, RECORD_PREFIXES);
 }
 
-async function idb<T>(
-  body: Locator,
-  database: string,
-  store: string,
-  query: { key: string } | 'keys' | 'all',
-): Promise<T | undefined> {
-  return body.evaluate(
-    (_body, names) =>
-      new Promise<T | undefined>((resolve, reject) => {
-        const request = indexedDB.open(names.database);
-        request.onupgradeneeded = () => request.transaction?.abort();
-        request.onerror = () => {
-          reject(request.error ?? new Error('IDB open failed'));
+type IdbQuery = { key: string } | 'keys' | 'all';
+
+function idb<T>(body: Locator, database: string, store: string, query: IdbQuery) {
+  const options = { database, store, query };
+  return body.evaluate(async (_body, { database, store, query }) => {
+    const db = await new Promise<IDBDatabase | undefined>((resolve, reject) => {
+      const request = indexedDB.open(database);
+      request.onupgradeneeded = () => {
+        // With no version specified, an upgrade would create a new database.
+        request.transaction!.abort();
+        resolve(undefined);
+      };
+      request.onsuccess = request.onerror = ({ type }) => {
+        if (type === 'success') resolve(request.result);
+        else reject(request.error ?? new Error('IDB open failed'));
+      };
+    });
+    if (!db) return undefined;
+    try {
+      if (!db.objectStoreNames.contains(store)) return undefined;
+      const tx = db.transaction(store, 'readonly');
+      const rows = tx.objectStore(store);
+      const collection = query === 'all' ? 'getAll' : 'getAllKeys';
+      const read = typeof query === 'string' ? rows[collection]() : rows.get(query.key);
+      return await new Promise<T | undefined>((resolve, reject) => {
+        tx.oncomplete = tx.onabort = ({ type }) => {
+          if (type === 'complete') resolve(read.result as T | undefined);
+          else reject(tx.error ?? new Error('IDB read aborted'));
         };
-        request.onsuccess = () => {
-          const db = request.result;
-          const tx = db.transaction(names.store, 'readonly');
-          const rows = tx.objectStore(names.store);
-          const readCollection = names.query === 'all' ? rows.getAll : rows.getAllKeys;
-          const read =
-            typeof names.query === 'string' ? readCollection.call(rows) : rows.get(names.query.key);
-          tx.oncomplete = () => {
-            db.close();
-            resolve(read.result as T | undefined);
-          };
-          tx.onabort = () => {
-            db.close();
-            reject(tx.error ?? new Error('IDB read aborted'));
-          };
-        };
-      }),
-    { database, store, query },
-  );
+      });
+    } finally {
+      db.close();
+    }
+  }, options);
 }
 
 export const draft = (body: Locator, key: string) =>
