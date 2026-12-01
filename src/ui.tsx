@@ -2,6 +2,7 @@
 import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { requestAssistant, type AssistantHost } from './app/assistant-entry';
 import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
@@ -42,6 +43,7 @@ interface ViewActions {
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
   readonly openMeasurement: (key: string, krKey: string) => void;
+  readonly openAssistant: ((krRef?: string) => void) | undefined;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
 }
@@ -66,6 +68,7 @@ function View() {
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
+  const [assistantUnavailable, setAssistantUnavailable] = useState(false);
   const [model, setModel] = useState<{
     editor: GoalEditor;
     view: ReturnType<GoalEditor['view']>;
@@ -88,9 +91,11 @@ function View() {
     let quarterOpen = false;
     let routeBoundary = 0;
     let returnToQuarter = false;
+    let displayedSnapshot: ReadSnapshot | undefined;
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
     const host = createHostFacade();
+    const assistantHost: typeof PluginAPI & AssistantHost = PluginAPI;
     const facade: EditorFacade = {
       ...host,
       apply: (plan, onIncomplete) =>
@@ -174,6 +179,7 @@ function View() {
       const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
       if (!latest()) return;
       displayed = stamp;
+      displayedSnapshot = snapshot;
       setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
       setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : '');
       void publishReferences(snapshot, listed.keys, latest);
@@ -231,6 +237,17 @@ function View() {
       if (active) void load();
     }
 
+    function openAssistant(krRef?: string) {
+      setAssistantUnavailable(false);
+      const record = displayedSnapshot && krRef ? recordAt(displayedSnapshot, krRef) : undefined;
+      const availableKrRefs = new Set(
+        krRef && record && 'kind' in record && record.kind === 'kr' ? [krRef] : [],
+      );
+      void requestAssistant(assistantHost, krRef, availableKrRefs).then((opened) => {
+        if (active) setAssistantUnavailable(!opened);
+      });
+    }
+
     function openQuarter() {
       if (editor.view().key || quarterOpen) return;
       quarterOpen = true;
@@ -279,6 +296,7 @@ function View() {
     }
     setActions({
       load: refresh,
+      openAssistant: typeof assistantHost.openAssistant === 'function' ? openAssistant : undefined,
       openQuarter,
       closeQuarter,
       clarifyQuarter(key) {
@@ -387,6 +405,8 @@ function View() {
       openQuarter={actions.openQuarter}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
+      openAssistant={actions.openAssistant}
+      assistantUnavailable={assistantUnavailable}
       resolveWipe={actions.resolveWipe}
       discard={actions.discard}
       create={(kind) => {

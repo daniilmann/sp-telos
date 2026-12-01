@@ -20,6 +20,8 @@ interface AppProps {
   readonly measurementView: ReturnType<KrValueEditor['view']>;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
+  readonly openAssistant: ((krRef?: string) => void) | undefined;
+  readonly assistantUnavailable: boolean;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
@@ -43,6 +45,8 @@ export function App({
   measurementView,
   measurementDrafts,
   openMeasurement,
+  openAssistant,
+  assistantUnavailable,
   resolveWipe,
   records,
   links,
@@ -70,7 +74,7 @@ export function App({
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
-      <KrValues editor={measurements} view={measurementView} />
+      <KrValues editor={measurements} view={measurementView} openAssistant={openAssistant} />
     ) : undefined;
   const form = {
     view,
@@ -116,6 +120,7 @@ export function App({
         </button>
       </header>
       {!review && message && <p role="status">{message}</p>}
+      {!review && assistantUnavailable && <p role="status">Ассистент недоступен.</p>}
       {!review && readOnly && readOnly !== view.message && (
         <p class="callout callout--warning">{readOnly}</p>
       )}
@@ -123,10 +128,20 @@ export function App({
         detail
       ) : (
         <div class="stack">
-          <div>
+          <div class="row">
             <button type="button" onClick={openQuarter}>
               {quarterReviewTitle}
             </button>
+            {openAssistant && (
+              <button
+                type="button"
+                onClick={() => {
+                  openAssistant();
+                }}
+              >
+                Ассистент
+              </button>
+            )}
           </div>
           {Object.entries(kindLabels).map(([kind, label]) => {
             const recordKind = asKind(kind);

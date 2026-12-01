@@ -1,0 +1,167 @@
+import { isObject, isRecordKeyOfKind, MAX_RECORD_BYTES, recordByteLength } from '../core/records';
+import { createDraftStore, type DraftStore } from '../platform/draft-store';
+
+export interface AssistantDraftScope {
+  readonly profileId: string;
+  readonly generation: number;
+}
+
+export interface AssistantOwnerInput {
+  readonly text: string;
+  readonly krRef?: string;
+}
+
+interface DraftPorts {
+  readonly drafts: DraftStore;
+  readonly now: () => number;
+  readonly getVerifiedScope: () => AssistantDraftScope | undefined;
+  readonly verifyOwnerInput: (
+    scope: AssistantDraftScope,
+    input: AssistantOwnerInput,
+  ) => Promise<boolean>;
+}
+
+function ownerInput(value: unknown): AssistantOwnerInput | undefined {
+  if (!isObject(value)) return undefined;
+  const keys = Object.keys(value);
+  if (!keys.includes('text') || keys.some((key) => key !== 'text' && key !== 'krRef')) {
+    return undefined;
+  }
+  const { text, krRef } = value;
+  if (typeof text !== 'string' || !text.trim() || recordByteLength(text) > MAX_RECORD_BYTES) {
+    return undefined;
+  }
+  if (!keys.includes('krRef')) return { text };
+  return isRecordKeyOfKind(krRef, 'kr') ? { text, krRef } : undefined;
+}
+
+function sameScope(scope: AssistantDraftScope, current: AssistantDraftScope | undefined) {
+  return (
+    scope.profileId.length > 0 &&
+    Number.isSafeInteger(scope.generation) &&
+    scope.generation >= 0 &&
+    scope.profileId === current?.profileId &&
+    scope.generation === current.generation
+  );
+}
+
+function draftKey(scope: AssistantDraftScope) {
+  return `assistant-draft:${scope.profileId}`;
+}
+
+export function createAssistantDrafts({
+  drafts,
+  now,
+  getVerifiedScope,
+  verifyOwnerInput,
+}: DraftPorts) {
+  let issued = 0;
+  const latest = new Map<string, number>();
+  const isCurrent = (scope: AssistantDraftScope) => sameScope(scope, getVerifiedScope());
+
+  async function admitted(scope: AssistantDraftScope, input: AssistantOwnerInput) {
+    try {
+      return await verifyOwnerInput(scope, input);
+    } catch {
+      return false;
+    }
+  }
+
+  return {
+    async save(scope: AssistantDraftScope, value: unknown): Promise<boolean> {
+      const input = ownerInput(value);
+      if (!input || !isCurrent(scope)) return false;
+      const key = draftKey(scope);
+      const order = ++issued;
+      if (!(await admitted(scope, input)) || !isCurrent(scope) || order < (latest.get(key) ?? 0)) {
+        return false;
+      }
+      latest.set(key, order);
+      drafts.write(key, { fields: { ...input }, baseVer: String(scope.generation), at: now() });
+      return (await drafts.flush()).ok && latest.get(key) === order && isCurrent(scope);
+    },
+    async read(
+      scope: AssistantDraftScope,
+      krRef?: string,
+    ): Promise<AssistantOwnerInput | undefined> {
+      if (!isCurrent(scope)) return undefined;
+      const key = draftKey(scope);
+      const order = latest.get(key);
+      if (!(await drafts.flush()).ok || !isCurrent(scope)) return undefined;
+      const result = await drafts.read(key);
+      if (result.failed || result.value?.baseVer !== String(scope.generation)) return undefined;
+      const input = ownerInput(result.value.fields);
+      if (!input || input.krRef !== krRef || !(await admitted(scope, input))) return undefined;
+      return isCurrent(scope) && latest.get(key) === order ? input : undefined;
+    },
+    async clearAfterWipe(
+      scope: AssistantDraftScope,
+      throughGeneration = scope.generation,
+    ): Promise<boolean> {
+      if (
+        !isCurrent(scope) ||
+        !Number.isSafeInteger(throughGeneration) ||
+        throughGeneration < 0 ||
+        throughGeneration > scope.generation
+      ) {
+        return false;
+      }
+      const key = draftKey(scope);
+      // Replaying a prior-generation wipe cannot supersede a save in the active generation.
+      const order = throughGeneration === scope.generation ? ++issued : undefined;
+      if (order !== undefined) latest.set(key, order);
+      const current = () => isCurrent(scope) && (order === undefined || latest.get(key) === order);
+      if (!(await drafts.flush()).ok || !current()) return false;
+      const { failed, value } = await drafts.read(key);
+      if (failed || !current()) return false;
+      if (!value || Number(value.baseVer) > throughGeneration) return true;
+      const removal = drafts.removeConfirmed(key, value, current, true);
+      return (await drafts.flush()).ok && removal?.state === 'removed' && current();
+    },
+  };
+}
+
+// Main sends requests only to the hidden, verified ZIP document. A read returns a
+// candidate for Main to re-admit against the current source before restoring it.
+export type AssistantDraftRequest = { readonly scope: AssistantDraftScope } & (
+  | { readonly operation: 'save'; readonly input: AssistantOwnerInput }
+  | { readonly operation: 'read'; readonly krRef?: string }
+  | { readonly operation: 'clear-after-wipe'; readonly throughGeneration: number }
+);
+
+export type AssistantDraftResponse = boolean | AssistantOwnerInput | undefined;
+
+export interface AssistantDraftDocumentPort {
+  connect(handle: (request: AssistantDraftRequest) => Promise<AssistantDraftResponse>): void;
+}
+
+function connectDraftDocument(port: AssistantDraftDocumentPort) {
+  let boundScope: AssistantDraftScope | undefined;
+  const drafts = createAssistantDrafts({
+    drafts: createDraftStore(),
+    now: Date.now,
+    getVerifiedScope: () => boundScope,
+    verifyOwnerInput: (scope) => Promise.resolve(sameScope(scope, boundScope)),
+  });
+
+  port.connect(async (request) => {
+    boundScope ??= { ...request.scope };
+    switch (request.operation) {
+      case 'save':
+        return drafts.save(request.scope, request.input);
+      case 'read':
+        return drafts.read(request.scope, request.krRef);
+      case 'clear-after-wipe':
+        return request.throughGeneration < request.scope.generation
+          ? drafts.clearAfterWipe(request.scope, request.throughGeneration)
+          : false;
+    }
+  });
+}
+
+if (typeof window !== 'undefined') {
+  const { telosAssistantDrafts } = window as Window & {
+    readonly telosAssistantDrafts?: AssistantDraftDocumentPort;
+  };
+  if (telosAssistantDrafts) connectDraftDocument(telosAssistantDrafts);
+}

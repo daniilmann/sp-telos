@@ -3,16 +3,30 @@ import { unconfirmed, unconfirmedMessage, type KrValueEditor } from '../../app/k
 export function KrValues({
   editor,
   view,
+  openAssistant,
 }: {
   readonly editor: KrValueEditor;
   readonly view: ReturnType<KrValueEditor['view']>;
+  readonly openAssistant: ((krRef: string) => void) | undefined;
 }) {
   const blocked = Boolean(view.readOnlyReason || view.wipe || view.conflict);
   const retry = view.retry && !blocked;
   const retryInStatus = view.message === unconfirmedMessage && retry;
   return (
     <section class="card stack" aria-labelledby="kr-values-title">
-      <h3 id="kr-values-title">Измерения</h3>
+      <header class="page-header">
+        <h3 id="kr-values-title">Измерения</h3>
+        {openAssistant && view.live && (
+          <button
+            type="button"
+            onClick={() => {
+              openAssistant(view.key);
+            }}
+          >
+            Ассистент
+          </button>
+        )}
+      </header>
       {view.measurements.length > 0 && (
         <ul class="list">
           {view.measurements.map(({ key, value }) => (

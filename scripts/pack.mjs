@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { ZIP_FILES, checkFileSet, checkManifest, parseImageVersion } from './bundle-checks.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -16,7 +16,16 @@ function fail(problems) {
   process.exit(1);
 }
 
-fail(checkFileSet(readdirSync(dist).sort()));
+const directories = new Set(ZIP_FILES.map((file) => dirname(file)));
+const entries = readdirSync(dist, { recursive: true, withFileTypes: true });
+const listedFiles = [];
+for (const entry of entries) {
+  const path = relative(dist, join(entry.parentPath, entry.name));
+  if (entry.isDirectory() && directories.has(path)) continue;
+  if (!entry.isFile()) fail([`unexpected entry: ${path}`]);
+  listedFiles.push(path);
+}
+fail(checkFileSet(listedFiles.sort()));
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const manifest = JSON.parse(readFileSync(join(dist, 'manifest.json'), 'utf8'));
@@ -31,7 +40,7 @@ if (process.env.GITHUB_REF_TYPE === 'tag') {
 }
 
 rmSync(zip, { force: true });
-execFileSync('/usr/bin/zip', ['-X', '-q', '-j', zip, ...ZIP_FILES.map((f) => join(dist, f))]);
+execFileSync('/usr/bin/zip', ['-X', '-q', zip, ...ZIP_FILES], { cwd: dist });
 
 const listed = execFileSync('/usr/bin/unzip', ['-Z1', zip], { encoding: 'utf8' })
   .split('\n')
