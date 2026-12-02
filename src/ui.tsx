@@ -69,7 +69,7 @@ function View() {
   const [links, setLinks] = useState(emptyLinks);
   const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
   const [weeklyStatuses, setWeeklyStatuses] = useState<
-    ReadonlyMap<string, { readonly status: WeeklyDraftStatus; readonly removalFailed?: true }>
+    ReadonlyMap<string, { readonly status: WeeklyDraftStatus }>
   >(new Map());
   const [message, setMessage] = useState('Загрузка…');
   const [model, setModel] = useState<{
@@ -173,17 +173,7 @@ function View() {
         onStatus(status) {
           setWeeklyStatuses((previous) => new Map(previous).set(status.taskId, { status }));
         },
-        onRemoval(taskId, outcome) {
-          if (outcome === 'failed') {
-            setWeeklyStatuses((previous) => {
-              const attempt = previous.get(taskId);
-              return attempt
-                ? new Map(previous).set(taskId, { ...attempt, removalFailed: true })
-                : previous;
-            });
-          }
-          refresh();
-        },
+        onRemoval: refresh,
       });
     showEditors();
 

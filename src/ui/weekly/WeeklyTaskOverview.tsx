@@ -5,10 +5,7 @@ import type { OverviewWeek, WeeklyTaskOverviewView } from '../../app/weekly-task
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 
 export interface WeeklyActions {
-  readonly weeklyStatuses: ReadonlyMap<
-    string,
-    { readonly status: WeeklyDraftStatus; readonly removalFailed?: true }
-  >;
+  readonly weeklyStatuses: ReadonlyMap<string, { readonly status: WeeklyDraftStatus }>;
   readonly planWeekly: ((taskId: string) => void) | undefined;
   readonly retryWeekly: ((taskId: string) => void) | undefined;
 }
@@ -41,7 +38,8 @@ function WeeklyPlan({
   planWeekly,
   retryWeekly,
 }: WeeklyActions & { readonly row: Row }) {
-  const { status, removalFailed } = weeklyStatuses.get(row.id) ?? {};
+  const { status } = weeklyStatuses.get(row.id) ?? {};
+  const removalFailed = status?.removalFailed;
   const state = status?.state;
   const planAvailable = planWeekly && !row.stale && canPlan(row.actionRow);
   const retry =

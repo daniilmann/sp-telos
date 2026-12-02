@@ -247,6 +247,7 @@ export function createWeeklyTaskDraft({
         status({ state: 'unknown', draftError: true });
         return;
       }
+      attempts.removalWarning(taskId, false);
       request = { intent, draft, phase: 'waiting' };
     }
     if (!request || request.phase === 'rejected' || request.phase === 'changed') {
@@ -340,6 +341,8 @@ export function createWeeklyTaskDraft({
             const draftError = result.state === 'unknown' && result.reason === 'storage';
             status({ ...retryOnly, ...(draftError && { draftError }) });
           }
+        } else if (isCurrent() && result.state === 'saved' && result.draft === 'absent') {
+          attempts.removalWarning(taskId, false);
         }
       } catch {
         if (!application.applied) status(retryOnly);
@@ -349,7 +352,10 @@ export function createWeeklyTaskDraft({
       const removal = application.probe?.queuedRemoval();
       if (removal) {
         const outcome = await removal;
-        if (isCurrent()) onRemoval?.(taskId, outcome);
+        if (isCurrent()) {
+          attempts.removalWarning(taskId, outcome === 'failed');
+          onRemoval?.(taskId, outcome);
+        }
       }
     }
   }
