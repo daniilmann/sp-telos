@@ -1,4 +1,5 @@
-import { compareKrFacts, readFact } from '../core/kr-measurements';
+import type { KrProjection } from '../core/assistant-kr-projection';
+import { compareKrFacts, readFact, type DisplayMeasurement } from '../core/kr-measurements';
 import { isPlan, type Plan, type PlanState } from '../core/plan';
 import * as records from '../core/records';
 import type { Draft, DraftStore } from '../platform/draft-store';
@@ -43,12 +44,18 @@ export async function listKrValueDrafts(drafts: DraftStore, keys: readonly strin
   return rows.filter((item) => item !== undefined).sort((a, b) => b.draft.at - a.draft.at);
 }
 
-export function readMeasurements(krKey: string, entries?: PlanState['entries']) {
-  return Object.entries(entries ?? {})
-    .flatMap(([key, raw]) => {
-      if (!key.startsWith(records.KR_VALUE_PREFIX)) return [];
-      const fact = readFact(key, raw);
-      return fact?.krKey === krKey ? [fact] : [];
-    })
-    .sort(compareKrFacts);
+export function readMeasurements(
+  krKey: string,
+  entries?: PlanState['entries'],
+  protection?: KrProjection,
+) {
+  const facts: DisplayMeasurement[] = Object.entries(entries ?? {}).flatMap(([key, raw]) => {
+    if (!key.startsWith(records.KR_VALUE_PREFIX)) return [];
+    const fact = readFact(key, raw);
+    return fact?.krKey === krKey ? [fact] : [];
+  });
+  for (const fact of protection?.measurements ?? []) {
+    if (fact.krKey === krKey) facts.push(fact);
+  }
+  return facts.sort(compareKrFacts);
 }

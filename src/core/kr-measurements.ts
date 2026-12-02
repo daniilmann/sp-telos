@@ -1,3 +1,4 @@
+import type { ProtectedMeasurement } from './assistant-kr-projection';
 import { decodeRecord, type StoredRecord } from './records';
 
 export type KrFact = Extract<StoredRecord, { kind: 'kr-value' }> & { readonly key: string };
@@ -9,6 +10,8 @@ export function readFact(key: string, raw: string): KrFact | undefined {
     : undefined;
 }
 
-export function compareKrFacts(a: KrFact, b: KrFact): number {
+export type DisplayMeasurement = KrFact | ProtectedMeasurement;
+
+export function compareKrFacts(a: DisplayMeasurement, b: DisplayMeasurement): number {
   return a.at - b.at || a.key.localeCompare(b.key);
 }

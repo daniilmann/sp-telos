@@ -1,12 +1,16 @@
+import type { KrProjection } from '../../core/assistant-kr-projection';
+import { KrHistory, krHistoryStatus } from './KrHistory';
 import { unconfirmed, unconfirmedMessage, type KrValueEditor } from '../../app/kr-values';
 
 export function KrValues({
   editor,
   view,
   openAssistant,
+  protection,
 }: {
   readonly editor: KrValueEditor;
   readonly view: ReturnType<KrValueEditor['view']>;
+  readonly protection: KrProjection | undefined;
   readonly openAssistant: ((krRef: string) => void) | undefined;
 }) {
   const blocked = Boolean(view.readOnlyReason || view.wipe || view.conflict);
@@ -27,15 +31,8 @@ export function KrValues({
           </button>
         )}
       </header>
-      {view.measurements.length > 0 && (
-        <ul class="list">
-          {view.measurements.map(({ key, value }) => (
-            <li class="list-item" key={key}>
-              {value}
-            </li>
-          ))}
-        </ul>
-      )}
+      <MeasurementList facts={view.measurements} />
+      <KrHistory krKey={view.key} projection={protection} live={view.live} />
       {view.readOnlyReason && <p class="callout callout--warning">{view.readOnlyReason}</p>}
       {view.conflict && !view.wipe && (
         <p class="callout callout--warning">
@@ -125,5 +122,25 @@ export function KrValues({
         </form>
       )}
     </section>
+  );
+}
+
+function MeasurementList({
+  facts,
+}: {
+  readonly facts: ReturnType<KrValueEditor['view']>['measurements'];
+}) {
+  if (facts.length === 0) return null;
+  return (
+    <ul class="list">
+      {facts.map((fact) => (
+        <li class="list-item" key={fact.key}>
+          {fact.value}
+          {'confirmation' in fact && (
+            <span class="text-muted"> · {krHistoryStatus[fact.confirmation]}</span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }

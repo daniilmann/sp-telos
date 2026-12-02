@@ -1,3 +1,5 @@
+import { incompleteKrProjection, type KrProjection } from '../core/assistant-kr-projection';
+import { readProtectedKr, type ProtectedKrReadPort } from './assistant-kr-read';
 import { createAssistantKrCoordinator, type AssistantKrScope } from '../app/assistant-kr-proposals';
 import type {
   AssistantDecisionInput,
@@ -13,6 +15,7 @@ import { WIPE_KEY } from '../core/records';
 
 // Exposed by the verified document's preload, with every call bound to its live scope.
 export interface AssistantKrHostPort {
+  readonly protection?: ProtectedKrReadPort;
   // Return a cached turn only while it belongs to the live document and scope.
   readOwnerTurn(
     scope: AssistantKrScope,
@@ -44,6 +47,7 @@ export type AssistantKrDocumentRequest = { readonly scope: AssistantKrScope } & 
   | { readonly operation: 'kr-append-decision'; readonly prepared: AssistantPreparedDecision }
   | { readonly operation: 'kr-read-measurement-snapshot'; readonly krRef: string }
   | { readonly operation: 'kr-read-proposal'; readonly proposalId: string }
+  | { readonly operation: 'kr-read-history'; readonly proposalId?: string }
 );
 
 interface AssistantKrResponses {
@@ -52,6 +56,7 @@ interface AssistantKrResponses {
   readonly 'kr-prepare-decision': AssistantPreparedDecision | undefined;
   readonly 'kr-append-decision': boolean;
   readonly 'kr-read-measurement-snapshot': AssistantKrSnapshot | undefined;
+  readonly 'kr-read-history': KrProjection;
   readonly 'kr-read-proposal': AssistantKrProposalState | undefined;
 }
 
@@ -113,6 +118,30 @@ export function connectAssistantKr(
         return coordinator.appendDecision(scope, request.prepared);
       case 'kr-read-measurement-snapshot':
         return coordinator.readMeasurementSnapshot(scope, request.krRef);
+      case 'kr-read-history': {
+        const protection = host.protection;
+        const scopeBeforeRead = getVerifiedScope();
+        if (
+          !protection ||
+          !scopeBeforeRead ||
+          scopeBeforeRead.lineId !== scope.lineId ||
+          scopeBeforeRead.profileId !== scope.profileId ||
+          scopeBeforeRead.generation !== scope.generation
+        )
+          return Promise.resolve(incompleteKrProjection);
+        return readProtectedKr(protection, scope.lineId).then((view) => {
+          if (getVerifiedScope() !== scopeBeforeRead) return incompleteKrProjection;
+          const projection = view();
+          if (request.proposalId === undefined) return projection;
+          return {
+            ...projection,
+            history: projection.history.filter((row) => row.proposalId === request.proposalId),
+            measurements: projection.measurements.filter(
+              (fact) => fact.proposalId === request.proposalId,
+            ),
+          };
+        });
+      }
       case 'kr-read-proposal':
         return coordinator.readProposalState(scope, request.proposalId);
     }

@@ -1,5 +1,11 @@
+import type { KrProjection } from '../../core/assistant-kr-projection';
+import { krHistoryStatus } from '../../ui/goals/KrHistory';
 import { createRef } from 'preact';
-import type { QuarterViewModel } from '../../app/quarter-review';
+import {
+  projectQuarterSnapshot,
+  type QuarterRoute,
+  type QuarterViewModel,
+} from '../../app/quarter-review';
 import type { QuarterLabel } from '../../core/quarter-review';
 
 export const quarterReviewTitle = 'Факты КР для закрытия квартала';
@@ -86,11 +92,12 @@ function ObjectiveFacts({
           <h5>{statement}</h5>
           {facts.length > 0 && (
             <ul class="list">
-              {facts.map(({ key: factKey, value, at }) => (
-                <li key={factKey}>
-                  <div class="quarter-text">{value}</div>
-                  <time class="text-muted" dateTime={new Date(at).toISOString()}>
-                    Внесено · {enteredAt.format(at)}
+              {facts.map((fact) => (
+                <li key={fact.key}>
+                  <div class="quarter-text">{fact.value}</div>
+                  <time class="text-muted" dateTime={new Date(fact.at).toISOString()}>
+                    {'confirmation' in fact ? krHistoryStatus[fact.confirmation] : 'Внесено'} ·{' '}
+                    {enteredAt.format(fact.at)}
                   </time>
                 </li>
               ))}
@@ -120,6 +127,9 @@ function ReviewStatus({ model, hookFailure }: Pick<QuarterReviewProps, 'model' |
         <p class="callout callout--warning" role="status">
           Данные неполны.
         </p>
+      )}
+      {model.protectedIncomplete && (
+        <p role="status">Защищённые измерения прочитаны не полностью.</p>
       )}
       {hasDeletedLinks && <p class="callout callout--warning">Некоторые связи недоступны.</p>}
     </>
@@ -198,4 +208,30 @@ export function QuarterReview({
       ))}
     </section>
   );
+}
+
+export function createQuarterView(
+  route: QuarterRoute,
+  protection: KrProjection | undefined,
+  hookFailure: string,
+  update: (select: (route: QuarterRoute) => QuarterRoute) => void,
+  actions: {
+    readonly closeQuarter: () => void;
+    readonly clarifyQuarter: QuarterReviewProps['onClarify'];
+  },
+): QuarterReviewProps | undefined {
+  if (route.screen !== 'quarter') return undefined;
+  return {
+    onBack: actions.closeQuarter,
+    onClarify: actions.clarifyQuarter,
+    model: projectQuarterSnapshot(route.read, route.selection.key, protection),
+    hookFailure,
+    onSelect(key) {
+      update((current) =>
+        current.screen === 'quarter'
+          ? { ...current, selection: { kind: 'explicit', key } }
+          : current,
+      );
+    },
+  };
 }

@@ -1,3 +1,4 @@
+import type { KrProjection } from '../core/assistant-kr-projection';
 import { linkedKind } from '../app/linked-editor-intent';
 import type { GoalEditor } from '../app/goal-editor';
 import type { KrValueEditor, listKrValueDrafts } from '../app/kr-values';
@@ -18,6 +19,7 @@ interface AppProps {
   readonly view: ReturnType<GoalEditor['view']>;
   readonly measurements: KrValueEditor;
   readonly measurementView: ReturnType<KrValueEditor['view']>;
+  readonly protection: KrProjection | undefined;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly openAssistant: ((krRef?: string) => void) | undefined;
@@ -43,6 +45,7 @@ export function App({
   view,
   measurements,
   measurementView,
+  protection,
   measurementDrafts,
   openMeasurement,
   openAssistant,
@@ -74,7 +77,12 @@ export function App({
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
-      <KrValues editor={measurements} view={measurementView} openAssistant={openAssistant} />
+      <KrValues
+        editor={measurements}
+        view={measurementView}
+        openAssistant={openAssistant}
+        protection={protection}
+      />
     ) : undefined;
   const form = {
     view,

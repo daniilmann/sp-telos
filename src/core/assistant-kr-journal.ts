@@ -1,3 +1,4 @@
+import { assistantJcs } from './assistant-kr-format';
 import {
   DECISION_PREFIX,
   decodeAssistantKrRecord,
@@ -7,7 +8,7 @@ import {
   type AssistantOfferedRecord,
   type UnapprovedDecision,
 } from './assistant-kr-records';
-import { canonicalJson, MODEL_VERSION } from './record-codec';
+import { MODEL_VERSION } from './record-codec';
 
 type Entries = Readonly<Record<string, string>>;
 
@@ -74,7 +75,12 @@ export interface Proposal {
 
 export function readCanonical(key: string, bytes: string) {
   const record = decodeAssistantKrRecord(key, bytes);
-  return record.ok && canonicalJson(record.value) === bytes ? record.value : undefined;
+  if (!record.ok) return undefined;
+  try {
+    return assistantJcs(record.value) === bytes ? record.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function readProposal(journal: Entries, lineId: string, id: string): Proposal | undefined {
@@ -163,8 +169,12 @@ export function buildDecisionWrite(
     ...(decision && { previousDecisionVer: decision.ver }),
     ...resolution,
   };
-  const value = canonicalJson(record);
-  return decodeAssistantKrRecord(key, value).ok ? { key, value } : undefined;
+  try {
+    const value = assistantJcs(record);
+    return decodeAssistantKrRecord(key, value).ok ? { key, value } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function prepareDecisionWrite(

@@ -1,4 +1,8 @@
 // Entry of ui.js (iframe).
+import { createQuarterView } from './ui/reviews/QuarterReview';
+import { createProtectedKrRefresh } from './app/protected-kr-refresh';
+import type { KrProjection } from './core/assistant-kr-projection';
+import type { ProtectedKrReadPort } from './platform/assistant-kr-read';
 import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
@@ -8,7 +12,6 @@ import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
 import {
-  projectQuarterSnapshot,
   settleQuarterRoute,
   type QuarterReadOutcome,
   type QuarterRoute,
@@ -65,6 +68,7 @@ function View() {
     draftKeys: readonly string[];
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
+  const [protection, setProtection] = useState<KrProjection>();
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
@@ -73,7 +77,6 @@ function View() {
     editor: GoalEditor;
     view: ReturnType<GoalEditor['view']>;
     measurements: KrValueEditor;
-    measurementView: ReturnType<KrValueEditor['view']>;
   }>();
   const [actions, setActions] = useState<ViewActions>();
   const [quarter, setQuarter] = useState<QuarterRoute>({
@@ -94,8 +97,16 @@ function View() {
     let displayedSnapshot: ReadSnapshot | undefined;
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
-    const host = createHostFacade();
+    const { telosProtectedKr } = window as Window & {
+      readonly telosProtectedKr?: ProtectedKrReadPort;
+    };
+    const host = createHostFacade(telosProtectedKr);
     const assistantHost: typeof PluginAPI & AssistantHost = PluginAPI;
+    const protectedReads = createProtectedKrRefresh(
+      host.readProtection,
+      typeof assistantHost.openAssistant === 'function',
+      setProtection,
+    );
     const facade: EditorFacade = {
       ...host,
       apply: (plan, onIncomplete) =>
@@ -108,6 +119,7 @@ function View() {
       observeRaw?: (outcome: QuarterReadOutcome) => void,
     ): Promise<ReadSnapshot> {
       const stamp = ++readNumber;
+      protectedReads.refresh();
       const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
       const compatibility = send({ cmd: 'compatibility' }).then(
         (reason) => {
@@ -157,7 +169,6 @@ function View() {
           editor,
           view: editor.view(),
           measurements,
-          measurementView: measurements.view(),
         });
     }
 
@@ -357,11 +368,13 @@ function View() {
     });
     void load(true);
     const draftWatch = setInterval(() => {
+      protectedReads.check();
       void editor.checkDraft();
       void measurements.checkDraft();
     }, 500);
     return () => {
       active = false;
+      protectedReads.close();
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
@@ -369,30 +382,18 @@ function View() {
   }, []);
 
   if (!model || !actions) return <p role="status">{message}</p>;
-  const { editor, view, measurements, measurementView } = model;
+  const { editor, view, measurements } = model;
   const open = actions.open;
-  const quarterView =
-    quarter.screen === 'quarter' && !view.key
-      ? {
-          model: projectQuarterSnapshot(quarter.read, quarter.selection.key),
-          hookFailure,
-          onSelect: (key: string | null) => {
-            setQuarter((route) =>
-              route.screen === 'quarter'
-                ? { ...route, selection: { kind: 'explicit', key } }
-                : route,
-            );
-          },
-          onBack: actions.closeQuarter,
-          onClarify: actions.clarifyQuarter,
-        }
-      : undefined;
+  const quarterView = view.key
+    ? undefined
+    : createQuarterView(quarter, protection, hookFailure, setQuarter, actions);
   return (
     <App
       editor={editor}
       view={view}
       measurements={measurements}
-      measurementView={measurementView}
+      measurementView={measurements.view(protection)}
+      protection={protection}
       records={data ? goalRecords(data.snapshot) : {}}
       links={links}
       draftKeys={data?.draftKeys ?? []}

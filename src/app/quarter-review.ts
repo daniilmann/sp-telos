@@ -1,3 +1,4 @@
+import type { KrProjection } from '../core/assistant-kr-projection';
 import {
   projectQuarterReview,
   quarterLabel,
@@ -44,6 +45,7 @@ export interface QuarterViewModel {
   readonly objectives: readonly ReviewObjective[];
   readonly incomplete: boolean;
   readonly hasDeletedLinks: boolean;
+  readonly protectedIncomplete?: boolean;
   readonly emptyReason?: EmptyReason;
 }
 
@@ -85,6 +87,7 @@ function settleQuarterSelection(
 export function projectQuarterSnapshot(
   state: QuarterReadState,
   selected: string | null,
+  protection?: KrProjection,
 ): QuarterViewModel {
   const selectedLabel = selected === null ? null : quarterLabel(selected);
   const snapshot = state.kind === 'loading' ? undefined : state.snapshot;
@@ -102,11 +105,17 @@ export function projectQuarterSnapshot(
   }
 
   const { labels, selectedExists, objectives, hasUnknownLinks, hasDeletedLinks } =
-    projectQuarterReview(snapshot.entries, selected);
+    projectQuarterReview(
+      snapshot.entries,
+      selected,
+      state.kind === 'received' ? protection : undefined,
+    );
   const incomplete = Boolean(
     snapshot.readOnlyReason || snapshot.unreadKeys?.length || hasUnknownLinks,
   );
   const emptyReason = incomplete ? 'partial' : 'absent';
+  const protectedIncomplete = protection && (protection.incomplete || state.kind !== 'received');
+  const factsEmptyReason = protectedIncomplete ? 'partial' : emptyReason;
   const availability = selectedExists ? 'present' : 'unavailable';
   return {
     phase: state.kind === 'received' ? 'ready' : 'stale',
@@ -118,11 +127,12 @@ export function projectQuarterSnapshot(
       ...objective,
       ...(objective.keyResults.length === 0 && { emptyReason }),
       keyResults: objective.keyResults.map((result) =>
-        result.facts.length === 0 ? { ...result, emptyReason } : result,
+        result.facts.length === 0 ? { ...result, emptyReason: factsEmptyReason } : result,
       ),
     })),
     incomplete,
     hasDeletedLinks,
+    ...(protectedIncomplete && { protectedIncomplete: true }),
     ...(labels.length === 0 && { emptyReason }),
   };
 }
