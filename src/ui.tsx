@@ -138,8 +138,10 @@ function View() {
         latestWeekly.readOnlyReason
       )
         return;
-      const current = latestWeekly.groups.backlog.find(({ id, stale }) => id === taskId && !stale);
-      if (current?.actionRow) return { row: current.actionRow, week: latestWeekly.week };
+      for (const rows of Object.values(latestWeekly.groups)) {
+        const current = rows.find(({ id, stale }) => id === taskId && !stale);
+        if (current?.actionRow) return { row: current.actionRow, week: latestWeekly.week };
+      }
     }
 
     const overview = createWeeklyTaskOverview({
@@ -149,6 +151,7 @@ function View() {
       publish(view) {
         latestWeekly = view;
         setWeekly(view);
+        void weeklyDraft?.overviewChanged?.();
         const endUtc = view.week?.endUtc;
         if (endUtc === boundary && boundaryTimer !== undefined) return;
         clearTimeout(boundaryTimer);

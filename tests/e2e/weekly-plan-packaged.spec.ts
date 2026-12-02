@@ -19,16 +19,12 @@ function row(frame: FrameLocator, group: string) {
 async function prepareTask(stand: Stand) {
   const profile = await stand.newProfile();
   await stand.connectSync(profile);
-  const source = profile.frame.locator('body');
-  const id = await source.evaluate(
+  const { frame } = profile;
+  const body = frame.locator('body');
+  const id = await body.evaluate(
     (_body, taskTitle) => PluginAPI.addTask({ title: taskTitle }),
     title,
   );
-  await sync(source);
-  // A fresh device with an initially empty log needs a replayed, installed basis.
-  await profile.page.reload();
-  const frame = await stand.openPlugin(profile.page);
-  const body = frame.locator('body');
   await sync(body);
   const refresh = frame.getByRole('button', { name: 'Обновить', exact: true }).first();
   const plan = row(frame, 'Бэклог').getByRole('button', { name: planLabel, exact: true });
@@ -37,7 +33,7 @@ async function prepareTask(stand: Stand) {
     await refresh.click();
     await expect(plan).toBeVisible({ timeout: 1000 });
   }).toPass({ timeout: 15_000 });
-  return { ...profile, frame, body, plan, key: `weekly:${id}` };
+  return { ...profile, body, plan, key: `weekly:${id}` };
 }
 
 async function observeClick(frame: FrameLocator, control: Locator) {

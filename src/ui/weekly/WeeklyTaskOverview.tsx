@@ -35,6 +35,23 @@ function weeklyStatusMessage(status: WeeklyDraftStatus): string {
   }
 }
 
+function offersPlan(status: WeeklyDraftStatus | undefined, hasDraft: boolean): boolean {
+  switch (status?.state) {
+    case undefined:
+      return !hasDraft;
+    case 'waiting':
+    case 'changed':
+    case 'rejected':
+    case 'saved':
+    case 'superseded':
+      return true;
+    case 'unknown':
+      return !status.checking && !status.draftError && !status.retryOnly;
+    default:
+      return false;
+  }
+}
+
 function WeeklyPlan({
   row,
   weeklyStatuses,
@@ -50,11 +67,10 @@ function WeeklyPlan({
       state === 'retry' ||
       (status?.state === 'unknown' && !status.checking) ||
       (!state && row.draft));
-  const plan =
-    planAvailable && (!state || state === 'waiting' || state === 'changed' || state === 'rejected');
+  const plan = planAvailable && offersPlan(status, Boolean(row.draft));
   return (
     <>
-      {plan && !retry && (
+      {plan && (
         <button
           type="button"
           onClick={() => {
@@ -211,7 +227,9 @@ export function WeeklyTaskOverview({
   view,
   ...actions
 }: TaskActions & { readonly view: WeeklyTaskOverviewView | undefined }) {
-  const rowActions = { ...actions, planWeekly: view?.readError ? undefined : actions.planWeekly };
+  const planWeekly =
+    view?.week && !view.readError && !view.readOnlyReason ? actions.planWeekly : undefined;
+  const rowActions = { ...actions, planWeekly };
   return (
     <section class="stack" aria-labelledby="weekly-task-heading">
       <h2 id="weekly-task-heading">Недельный обзор</h2>

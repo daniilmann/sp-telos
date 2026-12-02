@@ -18,17 +18,21 @@ import type {
   WeeklyWeek,
 } from '../platform/weekly-task-api';
 
+type Status =
+  | {
+      readonly state: 'unknown';
+      readonly draftError?: true;
+      readonly checking?: true;
+      readonly retryOnly?: true;
+    }
+  | { readonly state: 'pending' | 'retry' | 'superseded' | 'changed' | 'waiting' | 'rejected' };
+
 export type WeeklyDraftStatus = { readonly taskId: string } & (
+  | Status
   | { readonly state: 'saved'; readonly savedAt: number }
-  | { readonly state: 'unknown'; readonly draftError?: true; readonly checking?: true }
-  | { readonly state: 'pending' | 'retry' | 'superseded' | 'changed' | 'waiting' | 'rejected' }
 );
 
-type Status = {
-  readonly state: Exclude<WeeklyDraftStatus['state'], 'saved'>;
-  readonly draftError?: true;
-  readonly checking?: true;
-};
+const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
 interface PlanTarget {
   readonly row: WeeklyActionRow;
@@ -50,9 +54,13 @@ interface Dependencies extends WeeklyDraftSaveMethod {
 interface DraftIntent {
   readonly intent: WeeklyPlanIntent;
   readonly draft: Draft;
-  phase: 'unsent' | 'sent' | 'rejected';
+  phase: 'waiting' | 'changed' | 'sent' | 'cold' | 'coldUnknown' | 'rejected' | 'settled';
   ref?: AcceptedRef['ref'];
 }
+
+type Action =
+  | { readonly kind: 'plan'; readonly target: PlanTarget }
+  | { readonly kind: 'resume' | 'retry' };
 
 interface Attempt {
   readonly taskId: string;
@@ -111,6 +119,29 @@ function sameTarget(intent: WeeklyPlanIntent, { row, week }: PlanTarget): boolea
   );
 }
 
+function planAvailability(intent: WeeklyPlanIntent, target: PlanTarget | undefined) {
+  if (!target) return 'waiting';
+  const availability = target.row.writeAvailability;
+  if (
+    !availability.available &&
+    (availability.reason === 'uncertainTime' || availability.reason === 'incompleteSnapshot')
+  )
+    return 'waiting';
+  if (!sameTarget(intent, target)) return 'changed';
+  return canPlan(target.row) ? 'ready' : 'waiting';
+}
+
+function canReplace(request: DraftIntent, target: PlanTarget): boolean {
+  const { phase, intent } = request;
+  return (
+    phase === 'changed' ||
+    phase === 'coldUnknown' ||
+    phase === 'rejected' ||
+    phase === 'settled' ||
+    (phase === 'waiting' && !sameTarget(intent, target))
+  );
+}
+
 const rejectedCommands = new Set([
   'invalidInput',
   'unsupportedFormat',
@@ -141,7 +172,7 @@ export function createWeeklyTaskDraft({
   const attempts = new Map<string, AbortController>();
   let closed = false;
 
-  async function run(taskId: string, target?: PlanTarget): Promise<void> {
+  async function run(taskId: string, action: Action): Promise<void> {
     if (closed || attempts.has(taskId)) return;
     const controller = new AbortController();
     attempts.set(taskId, controller);
@@ -153,63 +184,75 @@ export function createWeeklyTaskDraft({
     status({ state: 'pending' });
 
     try {
-      const request = await loadIntent(attempt, target);
-      if (!request || !isCurrent()) return;
-      if (request.phase === 'unsent') {
-        if (!(await submit(request, attempt, target))) return;
+      const request = await loadIntent(attempt, action);
+      if (!request || !isCurrent() || request.phase === 'changed') return;
+      if (request.phase === 'waiting') {
+        const selected = action.kind === 'plan' ? action.target : undefined;
+        const current = currentPlan ? currentPlan(taskId) : selected;
+        const availability = planAvailability(request.intent, current);
+        if (availability !== 'ready') {
+          request.phase = availability;
+          status({ state: availability });
+          return;
+        }
+        if (!(await submit(request, attempt))) return;
         if (!request.ref) status({ state: 'unknown', checking: true });
       }
 
       if (!request.ref) {
+        if (request.phase === 'coldUnknown') request.phase = 'cold';
         const reply = await sendIntent({ mode: 'reconcile', intent: request.intent });
         if (!isCurrent()) return;
         if (reply.state === 'unknown') {
-          status(reply);
+          const cold = request.phase === 'cold';
+          if (cold) request.phase = 'coldUnknown';
+          status(cold ? reply : retryOnly);
           return;
         }
+        request.phase = 'sent';
         request.ref = reply.ref;
         status({ state: 'pending' });
       }
       onAccepted?.();
-      await poll(request.draft, request.ref, attempt);
+      await poll(request, request.ref, attempt);
     } catch {
-      status({ state: 'unknown' });
+      status(retryOnly);
     } finally {
       controller.abort();
       if (attempts.get(taskId) === controller) attempts.delete(taskId);
     }
   }
 
-  async function loadIntent({ taskId, isCurrent, status }: Attempt, target?: PlanTarget) {
+  async function loadIntent({ taskId, isCurrent, status }: Attempt, action: Action) {
     const key = weeklyDraftKey(taskId);
     const { failed, value } = await drafts.read(key);
-    if (!isCurrent()) return;
+    let request = intents.get(taskId);
+    if (!isCurrent() || (action.kind === 'resume' && request?.phase !== 'waiting')) return;
     if (failed) {
       status({ state: 'unknown', draftError: true });
       return;
     }
-    let request = intents.get(taskId);
+    const matches = request && value && canonicalJson(value) === canonicalJson(request.draft);
+    if (action.kind === 'resume') {
+      if (matches) return request;
+      intents.delete(taskId);
+      status(retryOnly);
+      return;
+    }
     if (value) {
-      if (!request || canonicalJson(value) !== canonicalJson(request.draft)) {
+      if (!matches) {
         const { intent } = value.fields;
         if (!isPlanIntent(intent, taskId)) {
           status({ state: 'unknown', draftError: true });
           return;
         }
         // After reopening a view, a persisted intent may already have reached the host.
-        request = { intent, draft: value, phase: 'sent' };
+        request = { intent, draft: value, phase: 'cold' };
       }
     } else request = undefined;
 
-    if (
-      !request ||
-      request.phase === 'rejected' ||
-      (request.phase === 'unsent' && target && !sameTarget(request.intent, target))
-    ) {
-      if (!target || !canPlan(target.row)) {
-        status({ state: 'changed' });
-        return;
-      }
+    if (action.kind === 'plan' && (!request || canReplace(request, action.target))) {
+      const { target } = action;
       const intent: WeeklyPlanIntent = {
         version: 1,
         kind: 'plan',
@@ -225,26 +268,17 @@ export function createWeeklyTaskDraft({
         status({ state: 'unknown', draftError: true });
         return;
       }
-      request = { intent, draft, phase: 'unsent' };
+      request = { intent, draft, phase: 'waiting' };
+    }
+    if (!request || request.phase === 'rejected' || request.phase === 'changed') {
+      status({ state: 'changed' });
+      return;
     }
     intents.set(taskId, request);
     return request;
   }
 
-  async function submit(
-    request: DraftIntent,
-    { taskId, status, isCurrent }: Attempt,
-    target?: PlanTarget,
-  ) {
-    const current = currentPlan ? currentPlan(taskId) : target;
-    if (!current || !canPlan(current.row)) {
-      status({ state: 'waiting' });
-      return false;
-    }
-    if (!sameTarget(request.intent, current)) {
-      status({ state: 'changed' });
-      return false;
-    }
+  async function submit(request: DraftIntent, { status, isCurrent }: Attempt) {
     request.phase = 'sent';
     try {
       const reply = await sendIntent({ mode: 'submit', intent: request.intent });
@@ -260,7 +294,7 @@ export function createWeeklyTaskDraft({
   }
 
   async function poll(
-    expected: Draft,
+    request: DraftIntent,
     ref: AcceptedRef['ref'],
     { taskId, signal, isCurrent, status }: Attempt,
   ): Promise<void> {
@@ -275,11 +309,12 @@ export function createWeeklyTaskDraft({
           Math.abs(reply.savedAt) <= 8.64e15
         )
           await applyCandidate(reply);
-        else status({ state: 'unknown' });
+        else status(retryOnly);
         return;
       }
       if (reply.state === 'superseded' || reply.state === 'unknown') {
-        status({ state: reply.state });
+        if (reply.state === 'superseded') markSuperseded();
+        else status(retryOnly);
         return;
       }
       if (reply.state === 'failed' || reply.sync !== 'ok' || now() - started >= 20_000) {
@@ -287,6 +322,12 @@ export function createWeeklyTaskDraft({
         return;
       }
       await waitForPoll(signal);
+    }
+
+    function markSuperseded() {
+      if (!isCurrent()) return;
+      request.phase = 'settled';
+      status({ state: 'superseded' });
     }
 
     async function applyCandidate(candidate: WeeklySaveCandidate): Promise<void> {
@@ -299,7 +340,7 @@ export function createWeeklyTaskDraft({
             if (!isCurrent() || guard.aborted || application.applied) return null;
             application.probe = await drafts.prepareWeeklyRemoval(
               weeklyDraftKey(taskId),
-              expected,
+              request.draft,
               isCurrent,
               guard,
             );
@@ -308,20 +349,21 @@ export function createWeeklyTaskDraft({
           applySaved(confirmed) {
             if (isCurrent() && !application.applied && confirmed.resultId === ref.resultId) {
               application.applied = true;
+              request.phase = 'settled';
               onStatus({ taskId, state: 'saved', savedAt: confirmed.savedAt });
             }
             return undefined;
           },
         });
         if (!application.applied) {
-          if (result.state === 'superseded') status({ state: 'superseded' });
+          if (result.state === 'superseded') markSuperseded();
           else {
             const draftError = result.state === 'unknown' && result.reason === 'storage';
-            status({ state: 'unknown', ...(draftError && { draftError }) });
+            status({ ...retryOnly, ...(draftError && { draftError }) });
           }
         }
       } catch {
-        if (!application.applied) status({ state: 'unknown' });
+        if (!application.applied) status(retryOnly);
       }
 
       // The form still owns this outcome after the host has revoked its guard.
@@ -336,16 +378,38 @@ export function createWeeklyTaskDraft({
   function suspend(): void {
     const active = [...attempts.values()];
     attempts.clear();
+    for (const request of intents.values()) {
+      if (request.phase === 'waiting' || request.phase === 'changed') request.phase = 'cold';
+    }
     for (const controller of active) controller.abort();
+  }
+
+  async function overviewChanged(): Promise<void> {
+    if (closed || !currentPlan) return;
+    const resumed: Promise<void>[] = [];
+    for (const [taskId, request] of intents) {
+      if (request.phase !== 'waiting') continue;
+      const availability = planAvailability(request.intent, currentPlan(taskId));
+      if (availability === 'changed') {
+        request.phase = 'changed';
+        onStatus({ taskId, state: 'changed' });
+      } else if (availability === 'ready') {
+        resumed.push(run(taskId, { kind: 'resume' }));
+      }
+    }
+    await Promise.all(resumed);
   }
 
   return {
     plan(row: WeeklyActionRow, week: WeeklyWeek): Promise<void> {
-      return canPlan(row) ? run(row.taskId, { row, week }) : Promise.resolve();
+      return canPlan(row)
+        ? run(row.taskId, { kind: 'plan', target: { row, week } })
+        : Promise.resolve();
     },
     retry(taskId: string): Promise<void> {
-      return run(taskId);
+      return run(taskId, { kind: 'retry' });
     },
+    ...(currentPlan && { overviewChanged }),
     suspend,
     close(): void {
       closed = true;
