@@ -36,6 +36,8 @@ export interface OwnedPair {
   readonly outcomeWrapperDigest: string;
   readonly factDigest: string;
   readonly outcomeDigest: string;
+  // Exact wipe wrapper at the durable commit, or null for a proven absent marker.
+  readonly wipeWrapperDigest: string | null;
   readonly receipt?: {
     readonly opId: string;
     readonly serverSeq: number;
@@ -55,7 +57,7 @@ export interface KrProjectionObservation {
     readonly clientId: string;
     readonly pairs: readonly OwnedPair[];
   };
-  // The host fences applied cursor, active scope, the authority binding, current stock and applicable own receipts.
+  // The host fences cursor, scope, keys, tombstones, wipe, own commits and applicable receipts.
   isCurrent(): boolean;
 }
 

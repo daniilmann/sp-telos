@@ -10,8 +10,13 @@ export type {
   KrProjectionPorts,
   KrProjectionRegistry,
 } from './assistant-kr-evidence';
-import { assistantJcs, sameKrLine, sameSigningScope } from './assistant-kr-format';
-import { readCanonical } from './assistant-kr-journal';
+import { assistantJcs, isDigest, sameKrLine, sameSigningScope } from './assistant-kr-format';
+import {
+  readChain,
+  type ChainSource,
+  type LocalStock,
+  type ProjectedChain,
+} from './assistant-kr-chain';
 import {
   DECISION_PREFIX,
   OFFERED_PREFIX,
@@ -27,6 +32,7 @@ import {
   type ProtectedKrOutcome,
 } from './assistant-kr-outcome';
 import {
+  describeKrStock,
   readKrWorkingReference,
   type KrLocatedRecord,
   verifyLocalKrStock,
@@ -70,53 +76,9 @@ export const incompleteKrProjection: KrProjection = {
   incomplete: true,
 };
 
-interface ProjectedChain {
-  readonly offered: AssistantOfferedRecord;
-  readonly offeredDigest: string;
-  readonly head: number;
-  readonly decision?: AssistantDecisionRecord;
-  readonly decisionDigest?: string;
-  readonly incomplete?: true;
-}
-
 function liveSource(stock: VerifiedStock, key: string): KrLocatedRecord | undefined {
   const row = stock.rows.get(key);
   return stock.exact.has(key) && !row?.removal ? row?.record : undefined;
-}
-
-function readChain(stock: VerifiedStock, key: string): ProjectedChain | undefined {
-  const source = liveSource(stock, key);
-  const bytes = stock.local.get(key)?.bytes;
-  const offered = bytes === undefined ? undefined : readCanonical(key, bytes);
-  if (!source || offered?.kind !== 'offered' || offered.lineId !== stock.reference.line.lineId)
-    return undefined;
-  let chain: ProjectedChain = {
-    offered,
-    offeredDigest: source.valueDigest,
-    head: source.position.serverSeq,
-  };
-  const seen = new Set([offered.proposalId]);
-  while (!chain.decision || chain.decision.status === 'deferred') {
-    const next = DECISION_PREFIX + (chain.decision?.ver ?? offered.proposalId);
-    if (!stock.rows.has(next) && !stock.local.has(next)) return chain;
-    const link = liveSource(stock, next);
-    const raw = stock.local.get(next)?.bytes;
-    const decision = raw === undefined ? undefined : readCanonical(next, raw);
-    if (
-      !link ||
-      link.position.serverSeq <= chain.head ||
-      decision?.kind !== 'decision' ||
-      decision.proposalId !== offered.proposalId ||
-      decision.lineId !== offered.lineId ||
-      decision.offeredVer !== offered.ver ||
-      decision.previousDecisionVer !== chain.decision?.ver ||
-      seen.has(decision.ver)
-    )
-      return { ...chain, incomplete: true };
-    seen.add(decision.ver);
-    chain = { ...chain, decision, decisionDigest: link.valueDigest, head: link.position.serverSeq };
-  }
-  return chain;
 }
 
 function ownsPair(
@@ -124,7 +86,7 @@ function ownsPair(
   outcome: ProtectedKrOutcome,
   factDigest: string,
   outcomeDigest: string,
-  stock: VerifiedStock,
+  local: LocalStock,
 ): OwnedPair | undefined {
   const { payload } = outcome.attestation;
   const own = observation.own;
@@ -138,8 +100,11 @@ function ownsPair(
       pair.outcomeOpId === payload.outcomeOpId &&
       pair.factDigest === factDigest &&
       pair.outcomeDigest === outcomeDigest &&
-      pair.factWrapperDigest === stock.local.get(payload.factKey)?.wrapperDigest &&
-      pair.outcomeWrapperDigest === stock.local.get(payload.outcomeKey)?.wrapperDigest,
+      isDigest(pair.factWrapperDigest) &&
+      isDigest(pair.outcomeWrapperDigest) &&
+      pair.factWrapperDigest === local.get(payload.factKey)?.wrapperDigest &&
+      pair.outcomeWrapperDigest === local.get(payload.outcomeKey)?.wrapperDigest &&
+      pair.wipeWrapperDigest === (local.get(WIPE_KEY)?.wrapperDigest ?? null),
   );
 }
 
@@ -243,7 +208,9 @@ function pairStatus(
   )
     return 'incomplete';
   if (removal)
-    return stock.exact.has(factKey) && removal.position.serverSeq > outcomeSeq
+    return stock.exact.has(factKey) &&
+      removal.confirmed &&
+      removal.confirmed.position.serverSeq > outcomeSeq
       ? 'deleted'
       : 'incomplete';
   return isSaved(own, stock.reference, factRecord, outcomeRecord) ? 'saved' : 'applied';
@@ -252,24 +219,25 @@ function pairStatus(
 type ProjectedPair = Pick<KrHistoryRow, 'status' | 'fact'> & { readonly deadline?: number };
 
 async function readPair(
-  stock: VerifiedStock,
+  local: LocalStock,
   chain: ProjectedChain,
   observation: KrProjectionObservation,
   registry: KrProjectionRegistry,
   ports: KrProjectionPorts,
+  stock?: VerifiedStock,
 ): Promise<ProjectedPair> {
   const decision = chain.decision;
   if (chain.incomplete) return { status: 'incomplete' };
   if (decision?.status !== 'approved') return { status: decision?.status ?? 'offered' };
   const factKey = FACT_PREFIX + decision.ver;
   const outcomeKey = OUTCOME_PREFIX + decision.ver;
-  const outcomeBytes = stock.local.get(outcomeKey)?.bytes;
+  const outcomeBytes = local.get(outcomeKey)?.bytes;
   const outcome =
     outcomeBytes === undefined ? undefined : readProtectedOutcome(outcomeKey, outcomeBytes);
   if (!outcome || outcomeBytes === undefined) return { status: 'incomplete' };
-  const factBytes = stock.rows.get(factKey)?.removal
+  const factBytes = stock?.rows.get(factKey)?.removal
     ? rebuildFact(chain, decision, outcomeKey)
-    : stock.local.get(factKey)?.bytes;
+    : local.get(factKey)?.bytes;
   const fact = factBytes === undefined ? undefined : readProtectedFact(factKey, factBytes);
   if (!fact || factBytes === undefined || !matchesPair(chain, outcome, fact))
     return { status: 'incomplete' };
@@ -287,47 +255,49 @@ async function readPair(
   );
   if (deadline === undefined) return { status: 'incomplete' };
   const own = Number.isFinite(deadline)
-    ? ownsPair(observation, outcome, factDigest, outcomeDigest, stock)
+    ? ownsPair(observation, outcome, factDigest, outcomeDigest, local)
     : undefined;
-  const status = pairStatus(
-    stock,
-    chain,
-    outcome,
-    { fact: factDigest, outcome: outcomeDigest },
-    own,
-  );
+  let status: KrHistoryStatus = own ? 'pending' : 'incomplete';
+  if (stock)
+    status = pairStatus(stock, chain, outcome, { fact: factDigest, outcome: outcomeDigest }, own);
   return status === 'pending' || status === 'applied' || status === 'saved'
     ? { status, fact, deadline }
     : { status, deadline };
 }
 
 async function projectStock(
-  stock: VerifiedStock,
+  local: LocalStock,
   observation: KrProjectionObservation,
   registry: KrProjectionRegistry,
   ports: KrProjectionPorts,
+  stock?: VerifiedStock,
 ): Promise<{ projection: KrProjection; deadline: number }> {
   let deadline = registry.until;
   const history: KrHistoryRow[] = [];
   const measurements: ProtectedMeasurement[] = [];
-  const keys = new Set([...stock.local.keys(), ...stock.rows.keys()]);
+  const keys = new Set([...local.keys(), ...(stock?.rows.keys() ?? [])]);
   const known = new Set<string>([WIPE_KEY]);
-  let incomplete = false;
+  let incomplete = !stock;
+  const localSources = stock ? undefined : await readLocalChainSources(local, ports);
+  if (!stock && !localSources) return { projection: incompleteKrProjection, deadline };
+  const sourceAt = (key: string) => (stock ? liveSource(stock, key) : localSources?.get(key));
   for (const key of keys) {
-    if (!key.startsWith(OFFERED_PREFIX) || stock.rows.get(key)?.removal) continue;
-    const chain = readChain(stock, key);
+    if (!key.startsWith(OFFERED_PREFIX) || stock?.rows.get(key)?.removal) continue;
+    const chain = readChain(local, registry.line.lineId, key, sourceAt, (key) => keys.has(key));
     if (!chain) {
       incomplete = true;
       continue;
     }
     const { offered, decision } = chain;
     const { deadline: effectDeadline, ...effect } = await readPair(
-      stock,
+      local,
       chain,
       observation,
       registry,
       ports,
+      stock,
     );
+    if (!stock && effect.status !== 'pending') continue;
     if (effectDeadline !== undefined) deadline = Math.min(deadline, effectDeadline);
     history.push({
       proposalId: offered.proposalId,
@@ -347,17 +317,33 @@ async function projectStock(
     }
     incomplete ||= effect.status === 'incomplete';
   }
-  for (const key of keys) {
-    if (!stock.rows.get(key)?.removal && !known.has(key) && !stock.exact.has(key))
-      incomplete = true;
-    if (
-      (key.startsWith(FACT_PREFIX) || key.startsWith(OUTCOME_PREFIX)) &&
-      !stock.rows.get(key)?.removal &&
-      !known.has(key)
-    )
-      incomplete = true;
-  }
+  incomplete ||= stock !== undefined && hasUnresolvedKeys(stock, keys, known);
   return { projection: { history, measurements, incomplete }, deadline };
+}
+
+async function readLocalChainSources(local: LocalStock, { sha256 }: KrProjectionPorts) {
+  const sources = new Map<string, ChainSource>();
+  const wipe = local.get(WIPE_KEY);
+  if (wipe && !(await describeKrStock(wipe, sha256))) return undefined;
+  for (const value of local.values()) {
+    if (!value.key.startsWith(OFFERED_PREFIX) && !value.key.startsWith(DECISION_PREFIX)) continue;
+    const source = await describeKrStock(value, sha256);
+    if (source?.kind === 'value') sources.set(value.key, source);
+  }
+  return sources;
+}
+
+function hasUnresolvedKeys(
+  stock: VerifiedStock,
+  keys: ReadonlySet<string>,
+  known: ReadonlySet<string>,
+) {
+  for (const key of keys) {
+    if (stock.rows.get(key)?.removal || known.has(key)) continue;
+    if (!stock.exact.has(key) || key.startsWith(FACT_PREFIX) || key.startsWith(OUTCOME_PREFIX))
+      return true;
+  }
+  return false;
 }
 
 /** A read exposes protected results only while the host's scope and readback fence hold. */
@@ -366,21 +352,17 @@ export async function readKrProjection(ports: KrProjectionPorts): Promise<() => 
     const [registry, observation] = await Promise.all([ports.readRegistry(), ports.observe()]);
     if (
       !registry?.revision ||
-      !observation?.readback ||
+      !observation ||
       observation.registryRevision !== registry.revision ||
       !sameKrLine(registry.line, observation.line)
     )
       return () => incompleteKrProjection;
-    const reference = await readKrWorkingReference(
-      observation.readback,
-      registry.line,
-      registry.initial,
-      ports.sha256,
-    );
-    if (!reference || !observation.isCurrent()) return () => incompleteKrProjection;
-    const stock = await verifyLocalKrStock(reference, observation.current, ports.sha256);
-    if (!stock) return () => incompleteKrProjection;
-    const { projection, deadline } = await projectStock(stock, observation, registry, ports);
+    if (!observation.isCurrent()) return () => incompleteKrProjection;
+    const stock = await readVerifiedStock(observation, registry, ports);
+    if (!stock && (observation.readback || !observation.own)) return () => incompleteKrProjection;
+    const local = stock?.local ?? new Map(observation.current.map((value) => [value.key, value]));
+    if (local.size !== observation.current.length) return () => incompleteKrProjection;
+    const { projection, deadline } = await projectStock(local, observation, registry, ports, stock);
     return () => {
       try {
         return Number.isFinite(deadline) && ports.now() < deadline && observation.isCurrent()
@@ -393,4 +375,19 @@ export async function readKrProjection(ports: KrProjectionPorts): Promise<() => 
   } catch {
     return () => incompleteKrProjection;
   }
+}
+
+async function readVerifiedStock(
+  observation: KrProjectionObservation,
+  registry: KrProjectionRegistry,
+  { sha256 }: KrProjectionPorts,
+) {
+  if (!observation.readback) return undefined;
+  const reference = await readKrWorkingReference(
+    observation.readback,
+    registry.line,
+    registry.initial,
+    sha256,
+  );
+  return reference && verifyLocalKrStock(reference, observation.current, sha256);
 }

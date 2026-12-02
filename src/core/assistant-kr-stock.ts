@@ -80,6 +80,10 @@ export interface KrLocatedRecord extends KrStockRecord {
 interface KrRemoval {
   readonly position: KrPosition;
   readonly tombstone?: KrStockRecord;
+  readonly confirmed?: {
+    readonly position: KrPosition;
+    readonly tombstone: KrStockRecord;
+  };
 }
 
 export interface KrStockRow {
@@ -102,12 +106,13 @@ export type KrConfirmedOperation = KrPosition &
   );
 
 export interface KrWorkingReference {
-  readonly format: 1;
+  readonly format: 2;
   readonly line: KrLine;
   readonly head: number;
   readonly operations: readonly KrConfirmedOperation[];
   readonly initial?: KrSnapshotAnchor;
   readonly rows: readonly KrStockRow[];
+  readonly physical: readonly KrStockRecord[];
   readonly wipe?: KrLocatedRecord;
 }
 
@@ -126,6 +131,10 @@ function validPosition(source: KrPosition): boolean {
 
 function exactPosition({ serverSeq, opId, wireDigest }: KrPosition): KrPosition {
   return { serverSeq, opId, wireDigest };
+}
+
+export function sameKrPosition(a: KrPosition | undefined, b: KrPosition): boolean {
+  return a?.serverSeq === b.serverSeq && a.opId === b.opId && a.wireDigest === b.wireDigest;
 }
 
 function exactLine({ lineId, httpsOrigin, accountId }: KrLine): KrLine {
@@ -224,7 +233,7 @@ export async function matchesKrSnapshotAnchor(
   const actual = await makeKrSnapshotAnchor(observedLine, observedSource, values, sha256);
   return (
     actual !== undefined &&
-    assistantJcs(exactPosition(expected.source)) === assistantJcs(actual.source) &&
+    sameKrPosition(expected.source, actual.source) &&
     expected.stockDigest === actual.stockDigest
   );
 }
@@ -232,6 +241,7 @@ export async function matchesKrSnapshotAnchor(
 async function applyStockDelta(
   operation: Extract<KrServerOperation, { kind: 'delta' }>,
   rows: Map<string, KrStockRow>,
+  physical: Map<string, KrStockRecord>,
   sha256: Sha256,
 ): Promise<Extract<KrConfirmedOperation, { kind: 'delta' }> | undefined> {
   const position = exactPosition(operation);
@@ -244,22 +254,31 @@ async function applyStockDelta(
     const previous = rows.get(key);
     if (change.kind === 'delete') {
       if (key === WIPE_KEY) return undefined;
-      rows.set(key, removedRow(key, position, previous?.record));
+      physical.delete(key);
+      rows.set(
+        key,
+        removedRow(key, { position, confirmed: previous?.removal?.confirmed }, previous?.record),
+      );
       changes.push({ kind: 'delete', key });
       continue;
     }
     const record = await describeKrStock(change.value, sha256);
     if (!record) return undefined;
+    physical.set(key, record);
     changes.push({ kind: 'put', record });
     if (record.kind === 'wipe') {
       if (previous?.record?.ver === record.ver) return undefined;
       // The wipe itself establishes the boundary even when tombstones arrive later.
       for (const oldKey of rows.keys()) {
-        if (oldKey !== WIPE_KEY) rows.set(oldKey, removedRow(oldKey, position));
+        if (oldKey !== WIPE_KEY) rows.set(oldKey, removedRow(oldKey, { position }));
       }
     }
     if (record.kind === 'tombstone') {
-      rows.set(key, removedRow(key, position, previous?.record, record));
+      const confirmed =
+        previous?.record && !previous.removal && previous.record.ver !== record.ver
+          ? { position, tombstone: record }
+          : undefined;
+      rows.set(key, removedRow(key, { position, tombstone: record, confirmed }, previous?.record));
       continue;
     }
     if (previous && record.kind !== 'wipe') return undefined;
@@ -273,11 +292,18 @@ async function applyStockDelta(
 
 function removedRow(
   key: string,
-  position: KrPosition,
+  {
+    position,
+    tombstone,
+    confirmed,
+  }: Omit<KrRemoval, 'confirmed'> & { confirmed?: KrRemoval['confirmed'] },
   record?: KrLocatedRecord,
-  tombstone?: KrStockRecord,
 ): KrStockRow {
-  return { key, ...(record && { record }), removal: { position, ...(tombstone && { tombstone }) } };
+  return {
+    key,
+    ...(record && { record }),
+    removal: { position, ...(tombstone && { tombstone }), ...(confirmed && { confirmed }) },
+  };
 }
 
 /** Produce an independently storable reference from authenticated readback and C1's anchor. */
@@ -295,6 +321,7 @@ export async function readKrWorkingReference(
     return undefined;
   const line = exactLine(trustedLine);
   const rows = new Map<string, KrStockRow>();
+  const physical = new Map<string, KrStockRecord>();
   const seen = new Set<string>();
   const operations: KrConfirmedOperation[] = [];
   let anchored: KrSnapshotAnchor | undefined;
@@ -326,7 +353,7 @@ export async function readKrWorkingReference(
       operations.push({ ...exactPosition(operation), kind: 'initial-import' });
     } else {
       if (!operation.clientId) return undefined;
-      const confirmed = await applyStockDelta(operation, rows, sha256);
+      const confirmed = await applyStockDelta(operation, rows, physical, sha256);
       if (!confirmed) return undefined;
       operations.push(confirmed);
     }
@@ -334,12 +361,13 @@ export async function readKrWorkingReference(
   if (initial !== undefined && !anchored) return undefined;
   const wipe = rows.get(WIPE_KEY)?.record;
   return {
-    format: 1,
+    format: 2,
     line,
     head: source.head,
     operations,
     ...(anchored && { initial: anchored }),
     rows: [...rows.values()].filter(({ key }) => key !== WIPE_KEY).sort(byKey),
+    physical: [...physical.values()].sort(byKey),
     ...(wipe && { wipe }),
   };
 }
@@ -358,7 +386,7 @@ export async function anchorKrWorkingCut(
   sha256: Sha256,
 ): Promise<KrSnapshotAnchor | undefined> {
   const source = reference.operations[reference.head - 1];
-  return source && anchorForStock(reference.line, source, krActiveStock(reference), sha256);
+  return source && anchorForStock(reference.line, source, reference.physical, sha256);
 }
 
 export function krActiveStock(reference: KrWorkingReference): readonly KrStockRecord[] {

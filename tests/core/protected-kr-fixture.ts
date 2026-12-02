@@ -170,6 +170,7 @@ export async function fixture() {
 
 export const pair = {
   scope,
+  wipeWrapperDigest: null,
   attemptId,
   clientId: 'fixture-client',
   factOpId: position(4).opId,

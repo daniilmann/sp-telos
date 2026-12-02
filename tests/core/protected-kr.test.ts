@@ -3,9 +3,12 @@ import { projectQuarterSnapshot } from '../../src/app/quarter-review';
 import { readMeasurements } from '../../src/app/kr-value-drafts';
 import { assistantJcs } from '../../src/core/assistant-kr-format';
 import { readProtectedOutcome } from '../../src/core/assistant-kr-outcome';
-import { verifyKrRestoration } from '../../src/core/assistant-kr-restoration';
 import {
-  anchorKrWorkingCut,
+  captureKrRestorationReference,
+  digestKrRestorationReference,
+  verifyKrRestoration,
+} from '../../src/core/assistant-kr-restoration';
+import {
   makeKrSnapshotAnchor,
   matchesKrSnapshotAnchor,
   readKrWorkingReference,
@@ -177,44 +180,58 @@ test('confirmed deletion hides the measurement, retains verified history and doe
 
 test('restoration binds the independently retained stock and replays a proven late wipe', async () => {
   const { initial } = await fixture();
-  const working = await readKrWorkingReference(
-    { line: scope, head: 5, operations },
-    scope,
-    initial,
-    sha256,
-  );
-  if (!working) throw new Error('Expected working reference');
-  const cut = await anchorKrWorkingCut(working, sha256);
-  if (!cut) throw new Error('Expected SQL cut anchor');
   const sqlDigest = digest('fixture SQL');
-  const expected = { cut, working, sqlDigest };
-  const candidate = { sqlDigest, line: scope, position: position(5), values };
+  const candidate = {
+    sqlDigest,
+    line: scope,
+    position: position(5),
+    operations: Array.from({ length: 5 }, (_, i) => position(i + 1)),
+    values,
+  };
+  const working = { observedHead: position(5), readback: { line: scope, head: 5, operations } };
+  const reference = await captureKrRestorationReference(candidate, working, scope, initial, sha256);
+  if (!reference) throw new Error('Expected working reference');
+  const pointer = { referenceDigest: await digestKrRestorationReference(reference, sha256) };
   const wipe = put('meta:wipe', { v: 2, ver: uuid(98), at: now });
-  const tail = { line: scope, head: 6, operations: [...operations, delta(6, wipe)] };
-  const verified = await verifyKrRestoration(expected, candidate, tail, sha256);
-  expect(verified?.wipe?.position.serverSeq).toBe(6);
+  const tail = {
+    observedHead: position(6),
+    readback: { line: scope, head: 6, operations: [...operations, delta(6, wipe)] },
+  };
+  const verified = await verifyKrRestoration(pointer, reference, candidate, tail, sha256);
+  expect(verified?.working.wipe?.position.serverSeq).toBe(6);
+  expect(verified?.lateWipes).toMatchObject([{ key: wipe.key, position: position(6) }]);
   expect(
-    verified?.rows.every(({ record, removal }) => !record && removal?.position.serverSeq === 6),
+    verified?.working.rows.every(
+      ({ record, removal }) => !record && removal?.position.serverSeq === 6,
+    ),
   ).toBe(true);
   expect(
-    await verifyKrRestoration(expected, { ...candidate, values: [] }, tail, sha256),
+    await verifyKrRestoration(pointer, reference, { ...candidate, values: [] }, tail, sha256),
   ).toBeUndefined();
   expect(
     await verifyKrRestoration(
-      expected,
+      pointer,
+      reference,
       { ...candidate, line: { ...scope, accountId: 'other' } },
       tail,
       sha256,
     ),
   ).toBeUndefined();
   expect(
-    await verifyKrRestoration(expected, candidate, { ...tail, head: 7 }, sha256),
+    await verifyKrRestoration(
+      pointer,
+      reference,
+      candidate,
+      { ...tail, observedHead: position(7) },
+      sha256,
+    ),
   ).toBeUndefined();
   expect(
     await verifyKrRestoration(
-      expected,
+      pointer,
+      reference,
       candidate,
-      { ...tail, operations: tail.operations.slice(1) },
+      { ...tail, readback: { ...tail.readback, operations: tail.readback.operations.slice(1) } },
       sha256,
     ),
   ).toBeUndefined();

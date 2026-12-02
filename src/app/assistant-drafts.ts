@@ -1,4 +1,4 @@
-import { incompleteKrProjection } from '../core/assistant-kr-projection';
+import { incompleteProtectedKr } from '../platform/assistant-kr-read';
 import { isObject, isRecordKeyOfKind, MAX_RECORD_BYTES, recordByteLength } from '../core/records';
 import {
   connectAssistantKr,
@@ -218,7 +218,7 @@ function connectDraftDocument(port: AssistantDraftDocumentPort) {
           : false;
       default:
         if (kr) return kr(request);
-        if (request.operation === 'kr-read-history') return incompleteKrProjection;
+        if (request.operation === 'kr-read-history') return incompleteProtectedKr;
         return request.operation === 'kr-can-prepare-approval' ||
           request.operation === 'kr-append-decision'
           ? false

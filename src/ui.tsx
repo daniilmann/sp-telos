@@ -1,10 +1,10 @@
 // Entry of ui.js (iframe).
 import { createQuarterView } from './ui/reviews/QuarterReview';
-import { createProtectedKrRefresh } from './app/protected-kr-refresh';
-import type { KrProjection } from './core/assistant-kr-projection';
-import type { ProtectedKrReadPort } from './platform/assistant-kr-read';
+import type { KrProjectionReader } from './app/protected-kr-refresh';
+import { connectKrProtection } from './platform/assistant-kr-read';
 import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
+import { flushSync } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { requestAssistant, type AssistantHost } from './app/assistant-entry';
 import { goalRecords, recordAt } from './app/commands';
@@ -68,7 +68,7 @@ function View() {
     draftKeys: readonly string[];
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
-  const [protection, setProtection] = useState<KrProjection>();
+  const [readProtection, setReadProtection] = useState<KrProjectionReader>();
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
@@ -97,15 +97,15 @@ function View() {
     let displayedSnapshot: ReadSnapshot | undefined;
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
-    const { telosProtectedKr } = window as Window & {
-      readonly telosProtectedKr?: ProtectedKrReadPort;
-    };
-    const host = createHostFacade(telosProtectedKr);
+    const host = createHostFacade();
     const assistantHost: typeof PluginAPI & AssistantHost = PluginAPI;
-    const protectedReads = createProtectedKrRefresh(
-      host.readProtection,
+    const protectedReads = connectKrProtection(
+      window.telosProtectedKr,
       typeof assistantHost.openAssistant === 'function',
-      setProtection,
+      (read) => {
+        setReadProtection(() => read);
+      },
+      flushSync,
     );
     const facade: EditorFacade = {
       ...host,
@@ -374,16 +374,16 @@ function View() {
     }, 500);
     return () => {
       active = false;
-      protectedReads.close();
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
+      protectedReads.close();
     };
   }, []);
 
   if (!model || !actions) return <p role="status">{message}</p>;
+  const protection = readProtection?.();
   const { editor, view, measurements } = model;
-  const open = actions.open;
   const quarterView = view.key
     ? undefined
     : createQuarterView(quarter, protection, hookFailure, setQuarter, actions);
@@ -400,7 +400,7 @@ function View() {
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}
       message={message || hookFailure}
-      open={open}
+      open={actions.open}
       refresh={actions.load}
       quarter={quarterView}
       openQuarter={actions.openQuarter}
@@ -411,7 +411,7 @@ function View() {
       resolveWipe={actions.resolveWipe}
       discard={actions.discard}
       create={(kind) => {
-        open(`${kind}:${newId()}`);
+        actions.open(`${kind}:${newId()}`);
       }}
       back={actions.back}
     />

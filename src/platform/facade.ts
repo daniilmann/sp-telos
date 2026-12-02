@@ -1,4 +1,3 @@
-import { readProtectedKr, type ProtectedKrReadPort } from './assistant-kr-read';
 import { sameDraft, type Draft, type DraftStore } from './draft-store';
 import type { SaveState } from '@super-productivity/plugin-api';
 import type { ApplyOptions } from '../app/commands';
@@ -184,10 +183,9 @@ export async function readRecords(additionalKeys: readonly string[] = []): Promi
   return { ...snapshot, readOnlyReason: timedOut ? enumerationTimeout : enumerationFailure };
 }
 
-export function createHostFacade(protection?: ProtectedKrReadPort) {
+export function createHostFacade() {
   return {
     read: readRecords,
-    readProtection: protection && (() => readProtectedKr(protection)),
     readBaseReferences,
     linkedRecordKey,
     readSaveState(keys: string[]): Promise<SaveState> {

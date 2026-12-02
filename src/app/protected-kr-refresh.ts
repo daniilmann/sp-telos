@@ -1,38 +1,42 @@
 import { incompleteKrProjection, type KrProjection } from '../core/assistant-kr-projection';
 
+export type KrProjectionReader = () => KrProjection;
+
+const readIncomplete = () => incompleteKrProjection;
+
 export function createProtectedKrRefresh(
-  read: (() => Promise<() => KrProjection>) | undefined,
+  read: (() => Promise<KrProjectionReader>) | undefined,
   hasAssistant: boolean,
-  publish: (view: KrProjection | undefined) => void,
+  publish: (read: KrProjectionReader | undefined) => void,
 ) {
   let latest = 0;
-  let previous: KrProjection | undefined;
-  let evaluate: (() => KrProjection) | undefined;
+  let published: KrProjectionReader | undefined;
+  const fallback = hasAssistant || read ? readIncomplete : undefined;
 
-  function show(view: KrProjection | undefined) {
-    if (view === previous) return;
-    previous = view;
-    publish(view);
+  function show(reader: KrProjectionReader | undefined) {
+    if (reader === published) return;
+    published = reader;
+    publish(reader);
   }
 
   return {
-    refresh() {
+    refresh(force = false) {
       const stamp = ++latest;
-      evaluate = undefined;
-      show(hasAssistant || read ? incompleteKrProjection : undefined);
+      show(force && fallback ? () => fallback() : fallback);
       if (read)
         void read().then((view) => {
           if (stamp !== latest) return;
-          evaluate = view;
-          show(view());
+          if (view() !== incompleteKrProjection) {
+            show(() => (stamp === latest ? view() : incompleteKrProjection));
+          }
         });
     },
     check() {
-      if (evaluate) show(evaluate());
+      if (published?.() === incompleteKrProjection) show(fallback);
     },
     close() {
       latest++;
-      evaluate = undefined;
+      published = undefined;
     },
   };
 }
