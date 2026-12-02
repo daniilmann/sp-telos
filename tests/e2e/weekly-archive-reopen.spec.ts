@@ -139,7 +139,7 @@ test('one click reopens a closed archive row with the published preview and wait
   expect((await snapshot(page)).previews).toEqual([]);
   await startReopen(overview);
 
-  const restoreToken = 'restore-archive-root';
+  const restoreToken = 'restore.archive-root';
   await expect
     .poll(async () => (await snapshot(page)).previews)
     .toEqual([
@@ -191,7 +191,7 @@ test('shows every archive tree participant before confirmation and reconciles th
   expect((await snapshot(page)).previews).toEqual([]);
   await startReopen(overview);
   const panel = previewPanel(page);
-  const treeToken = 'restore-archive-root.lifecycle-S.lifecycle-K';
+  const treeToken = 'restore.archive-root.lifecycle-S.lifecycle-K';
   await expect
     .poll(async () => (await snapshot(page)).previews)
     .toEqual([
@@ -266,7 +266,7 @@ test('shows every archive tree participant before confirmation and reconciles th
   });
   await page.getByRole('button', { name: 'Обновить', exact: true }).first().click();
   await startReopen(overview);
-  const nextToken = 'restore-new-archive-R.new-archive-S';
+  const nextToken = 'restore.new-archive-R.new-archive-S';
   await expect
     .poll(async () => (await snapshot(page)).previews.at(-1))
     .toEqual({
