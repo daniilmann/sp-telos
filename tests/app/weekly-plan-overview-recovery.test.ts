@@ -1,241 +1,20 @@
-import {
-  isValidElement,
-  toChildArray,
-  type ComponentChildren,
-  type FunctionComponent,
-  type VNode,
-} from 'preact';
 import { expect, it, vi } from 'vitest';
-import { createWeeklyTaskDraft, type WeeklyDraftStatus } from '../../src/app/weekly-task-draft';
-import {
-  createWeeklyTaskOverview,
-  type OverviewWeek,
-  type WeeklyOverviewRead,
-  type WeeklyTaskOverviewView,
-} from '../../src/app/weekly-task-overview';
-import { EMPTY_STATE } from '../../src/core/plan';
-import { createDraftStore } from '../../src/platform/draft-store';
-import type {
-  AcceptedRef,
-  WeeklyActionRow,
-  WeeklyDraftSaveMethod,
-  WeeklyIntentReply,
-  WeeklyIntentRequest,
-  WeeklyPlanIntent,
-  WeeklySaveCandidate,
-  WeeklyTaskSaveState,
-} from '../../src/platform/weekly-task-api';
-import { WeeklyTaskOverview } from '../../src/ui/weekly/WeeklyTaskOverview';
-import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 import { createDeferred } from '../fakes/fake-facade';
+import {
+  accepted,
+  candidate,
+  confirmedWeek,
+  key,
+  nextWeek,
+  openOverview,
+  planLabel,
+  retryLabel,
+  returnedRow,
+  row,
+  week,
+} from '../fakes/weekly-plan-overview-fixture';
 
-const row = {
-  taskId: 'agenda',
-  source: 'active',
-  state: 'backlog',
-  lifecycleToken: 'lifecycle',
-  writeAvailability: { available: true },
-  availableActions: ['plan'],
-} as const;
-const week = {
-  startUtc: Date.parse('2026-11-29T21:00:00Z'),
-  endUtc: Date.parse('2026-12-06T21:00:00Z'),
-  endDate: '2026-12-06',
-  zone: 'Europe/Moscow',
-};
-const confirmedWeek = { ...week, timeStatus: 'confirmed' } as const;
-const nextWeek = {
-  ...confirmedWeek,
-  startUtc: week.endUtc,
-  endUtc: Date.parse('2026-12-13T21:00:00Z'),
-  endDate: '2026-12-13',
-};
-const returnedRow = { ...row, lifecycleToken: 'returned-to-backlog' };
-const key = `weekly:${row.taskId}`;
-const accepted = { state: 'accepted', ref: { opId: 'op', resultId: 'result' } } as const;
-const candidate: WeeklySaveCandidate = {
-  state: 'saved',
-  resultId: accepted.ref.resultId,
-  savedAt: week.startUtc + 60_000,
-  sync: 'ok',
-};
-
-type SendIntent = (request: WeeklyIntentRequest<WeeklyPlanIntent>) => Promise<WeeklyIntentReply>;
-type DraftModel = ReturnType<typeof createWeeklyTaskDraft> & {
-  overviewChanged?: () => Promise<void>;
-};
-
-const planLabel = 'В план на эту неделю';
-const retryLabel = 'Повторить';
 const unknown = { state: 'unknown' } as const;
-const offline = { state: 'pending', sync: 'offline' } as const;
-
-interface ElementProps {
-  readonly children?: ComponentChildren;
-  readonly onClick?: () => void;
-}
-
-function* elements(tree: ComponentChildren): Generator<VNode<ElementProps>> {
-  for (const child of toChildArray(tree)) {
-    if (!isValidElement(child)) continue;
-    const node = child as VNode<ElementProps>;
-    if (typeof node.type === 'function') {
-      yield* elements((node.type as FunctionComponent<ElementProps>)(node.props));
-    } else {
-      yield node;
-      yield* elements(node.props.children);
-    }
-  }
-}
-
-const applyCandidate: WeeklyDraftSaveMethod['applyWeeklyTaskSave'] = async (polled, attempt) => {
-  expect(polled).toEqual(candidate);
-  const guard = new AbortController();
-  const probe = await attempt.prepare(guard.signal);
-  return new Promise((resolve, reject) => {
-    probe!(
-      guard.signal,
-      (draft) => {
-        if (draft.kind !== 'matched' || !draft.enqueueDelete()) {
-          reject(new Error('Expected the original draft and its queued removal.'));
-        } else {
-          attempt.applySaved(polled);
-          guard.abort();
-          resolve({ state: 'saved', draft: 'deleteQueued' });
-        }
-        return undefined;
-      },
-      () => {
-        reject(new Error('Draft inspection failed.'));
-        return undefined;
-      },
-    );
-  });
-};
-
-function openOverview(db = createFakeDraftDatabase()) {
-  const drafts = createDraftStore(db.factory);
-  const claim = vi.spyOn(drafts, 'claimWeekly');
-  const sendIntent = vi.fn<SendIntent>().mockResolvedValue(accepted);
-  const readSaveState = vi
-    .fn<(ref: AcceptedRef['ref']) => Promise<WeeklyTaskSaveState>>()
-    .mockResolvedValue(offline);
-  const weeklyStatuses = new Map<string, { status: WeeklyDraftStatus }>();
-  let view: WeeklyTaskOverviewView | undefined;
-  let action: Promise<void> | undefined;
-  const notifications: Promise<void>[] = [];
-
-  function currentPlan(taskId: string) {
-    if (!view?.week || view.readError || view.readOnlyReason) return;
-    const current = view.groups.backlog.find(({ id, stale }) => id === taskId && !stale);
-    if (current?.actionRow) return { row: current.actionRow, week: view.week };
-  }
-
-  const onStatus = vi.fn((status: WeeklyDraftStatus) => {
-    weeklyStatuses.set(status.taskId, { status });
-  });
-  const model: DraftModel = createWeeklyTaskDraft({
-    drafts,
-    currentPlan,
-    sendIntent,
-    onStatus,
-    readSaveState,
-    applyWeeklyTaskSave: applyCandidate,
-  });
-  const readOverview = vi.fn<() => Promise<WeeklyOverviewRead>>();
-  const overview = createWeeklyTaskOverview({
-    drafts,
-    readOverview,
-    readLinks: () => Promise.resolve({ state: EMPTY_STATE, references: {} }),
-    publish(fresh) {
-      view = fresh;
-      // The absent notification leaves the real sender untouched on the RED baseline.
-      const notification = model.overviewChanged?.();
-      if (notification) notifications.push(notification);
-    },
-  });
-
-  function publish(target: WeeklyActionRow = row, timestamp: OverviewWeek = confirmedWeek) {
-    const confirmed = timestamp.timeStatus === 'confirmed';
-    readOverview.mockResolvedValue({
-      kind: 'weekly',
-      week: timestamp,
-      active: {
-        complete: true,
-        tasks: [
-          {
-            id: target.taskId,
-            title: 'Повестка',
-            state: target.state,
-            ...(confirmed && { actionRow: target }),
-            ...(target === returnedRow && {
-              lastReturn: { assignmentId: 'original-assignment', endDate: week.endDate },
-            }),
-          },
-        ],
-      },
-      archive: { complete: true, tasks: [] },
-      ...(!confirmed && { readOnlyReason: 'Ожидается подтверждение недели.' }),
-    });
-    return overview.refresh();
-  }
-
-  function button(label: string) {
-    const tree = WeeklyTaskOverview({
-      view,
-      weeklyStatuses,
-      openTask: vi.fn(),
-      openSource: vi.fn(),
-      planWeekly(taskId) {
-        const target = currentPlan(taskId);
-        if (target) action = model.plan(target.row, target.week);
-      },
-      retryWeekly(taskId) {
-        action = model.retry(taskId);
-      },
-    });
-    return [...elements(tree)].find(
-      ({ type, props }) => type === 'button' && props.children === label,
-    )?.props.onClick;
-  }
-
-  function press(handler: () => void) {
-    action = undefined;
-    handler();
-    expect(action).toBeInstanceOf(Promise);
-    return action!;
-  }
-
-  async function mutation(index: number) {
-    await vi.waitFor(() => {
-      expect(db.mutations[index]?.pendingKeys).toEqual([key]);
-    });
-    return db.mutations[index]!;
-  }
-
-  async function commit(index: number) {
-    const transaction = await mutation(index);
-    transaction.succeedRequest();
-    transaction.complete();
-  }
-
-  return {
-    db,
-    drafts,
-    model,
-    claim,
-    sendIntent,
-    readSaveState,
-    onStatus,
-    publish,
-    button,
-    press,
-    mutation,
-    commit,
-    view: () => view,
-    settle: () => Promise.all(notifications.splice(0)),
-  };
-}
 
 async function beginUncertainPlan(f: ReturnType<typeof openOverview>) {
   await f.publish();
@@ -263,6 +42,122 @@ async function waitWithDraft(f: ReturnType<typeof openOverview>) {
   });
   return stored!;
 }
+
+async function commitFreshPlan(
+  f: ReturnType<typeof openOverview>,
+  index: number,
+  previousSubmits: number,
+) {
+  const write = await vi.waitUntil(() => f.db.mutations[index]).catch(() => undefined);
+  if (!write) {
+    expect(f.sendIntent, 'submit after the previous attempt was released').toHaveBeenCalledTimes(
+      previousSubmits + 1,
+    );
+    throw new Error('The fresh plan must commit its own draft.');
+  }
+  expect(write.pendingKeys).toEqual([key]);
+  write.succeedRequest();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(f.sendIntent).toHaveBeenCalledTimes(previousSubmits);
+  write.complete();
+}
+
+it('uses the first Backlog click while the saved draft removal awaits commit', async () => {
+  const f = openOverview();
+  f.readSaveState.mockResolvedValueOnce(candidate);
+  await f.publish();
+  const initial = f.press(f.button(planLabel)!);
+  await f.commit(0);
+  const removal = await f.mutation(1);
+  removal.succeedRequest();
+  const original = f.sendIntent.mock.calls[0]![0];
+
+  let replacement: Promise<void>;
+  try {
+    expect(original.mode).toBe('submit');
+    expect(f.onStatus).toHaveBeenLastCalledWith({
+      taskId: row.taskId,
+      state: 'saved',
+      savedAt: candidate.savedAt,
+    });
+    await f.publish(returnedRow, nextWeek);
+    await f.settle();
+    expect(f.view()?.groups.backlog).toMatchObject([{ id: row.taskId, actionRow: returnedRow }]);
+    expect(removal.finished).toBe(false);
+    expect(f.onRemoval).not.toHaveBeenCalled();
+    const button = f.button(planLabel);
+    expect(button).toBeTypeOf('function');
+    replacement = f.press(button!);
+    expect(f.sendIntent).toHaveBeenCalledTimes(1);
+  } finally {
+    removal.complete();
+  }
+
+  await vi.waitFor(() => {
+    expect(f.onRemoval).toHaveBeenCalledExactlyOnceWith(row.taskId, 'removed');
+  });
+  await commitFreshPlan(f, 2, 1);
+  await Promise.all([initial, replacement]);
+  expect(f.sendIntent).toHaveBeenCalledTimes(2);
+  const fresh = f.sendIntent.mock.calls[1]![0];
+  expect(fresh).toMatchObject({
+    mode: 'submit',
+    intent: {
+      taskId: row.taskId,
+      expectedToken: returnedRow.lifecycleToken,
+      week: { startUtc: nextWeek.startUtc, endUtc: nextWeek.endUtc },
+    },
+  });
+  expect(fresh.intent.requestId).toMatch(/\S/);
+  expect(fresh.intent.requestId).not.toBe(original.intent.requestId);
+  expect((await f.drafts.read(key)).value?.fields.intent).toEqual(fresh.intent);
+});
+
+it('uses the first new-week click while the old resume is reading the draft', async () => {
+  const f = openOverview();
+  const stored = await waitWithDraft(f);
+  const release = createDeferred();
+  const readDraft = f.drafts.read.bind(f.drafts);
+  const read = vi.spyOn(f.drafts, 'read').mockImplementationOnce(async (draftKey) => {
+    const result = await readDraft(draftKey);
+    await release.promise;
+    return result;
+  });
+
+  let replacement: Promise<void>;
+  try {
+    await f.publish();
+    expect(read).toHaveBeenNthCalledWith(1, key);
+    expect(f.onStatus).toHaveBeenLastCalledWith({ taskId: row.taskId, state: 'pending' });
+    expect(f.sendIntent).not.toHaveBeenCalled();
+
+    await f.publish(row, nextWeek);
+    expect(f.view()?.week).toEqual(nextWeek);
+    expect(f.onStatus).toHaveBeenLastCalledWith({ taskId: row.taskId, state: 'changed' });
+    const button = f.button(planLabel);
+    expect(button).toBeTypeOf('function');
+    replacement = f.press(button!);
+    expect(f.sendIntent).not.toHaveBeenCalled();
+  } finally {
+    release.resolve();
+  }
+
+  await commitFreshPlan(f, 1, 0);
+  await Promise.all([replacement, f.settle()]);
+  expect(f.sendIntent).toHaveBeenCalledTimes(1);
+  const fresh = f.sendIntent.mock.calls[0]![0];
+  expect(fresh).toMatchObject({
+    mode: 'submit',
+    intent: {
+      taskId: row.taskId,
+      expectedToken: row.lifecycleToken,
+      week: { startUtc: nextWeek.startUtc, endUtc: nextWeek.endUtc },
+    },
+  });
+  expect(fresh.intent.requestId).toMatch(/\S/);
+  expect(fresh.intent.requestId).not.toBe(stored.fields.intent.requestId);
+  expect((await f.drafts.read(key)).value?.fields.intent).toEqual(fresh.intent);
+});
 
 it('offers a new plan from the open Backlog after saved and superseded outcomes', async () => {
   for (const outcome of [candidate, { state: 'superseded', sync: 'ok' }] as const) {
