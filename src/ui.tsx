@@ -6,6 +6,7 @@ import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
+import { createWeeklyTaskOverview, type WeeklyTaskOverviewView } from './app/weekly-task-overview';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
 import {
@@ -17,11 +18,19 @@ import {
   type ReadSnapshot,
 } from './platform/facade';
 import { send } from './platform/iframe-messaging';
+import { bindWeeklyTaskReader } from './platform/weekly-tasks';
 import { App } from './ui/App';
 
-type RefreshHook = PluginHooks.DATA_CHANGED | PluginHooks.PERSISTED_DATA_CHANGED;
+type RefreshHook =
+  | PluginHooks.ANY_TASK_UPDATE
+  | PluginHooks.DATA_CHANGED
+  | PluginHooks.PERSISTED_DATA_CHANGED;
 
-const refreshHooks = ['dataChanged', 'persistedDataChanged'] satisfies `${RefreshHook}`[];
+const refreshHooks = [
+  'anyTaskUpdate',
+  'dataChanged',
+  'persistedDataChanged',
+] satisfies `${RefreshHook}`[];
 
 function isRefreshHook(hook: string): hook is RefreshHook {
   return refreshHooks.some((name) => name === hook);
@@ -30,6 +39,7 @@ function isRefreshHook(hook: string): hook is RefreshHook {
 interface ViewActions {
   readonly load: () => void;
   readonly open: (key: string) => void;
+  readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
   readonly openMeasurement: (key: string, krKey: string) => void;
@@ -55,6 +65,7 @@ function View() {
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
   const [links, setLinks] = useState(emptyLinks);
+  const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
   const [message, setMessage] = useState('Загрузка…');
   const [model, setModel] = useState<{
     editor: GoalEditor;
@@ -110,6 +121,22 @@ function View() {
       onChange: showEditors,
     });
     const measurements = createKrValueEditor({ facade, drafts, now, newId, onChange: showEditors });
+    let readListLinks: Parameters<typeof createWeeklyTaskOverview>[0]['readLinks'];
+    let boundary: number | undefined;
+    let boundaryTimer: ReturnType<typeof setTimeout> | undefined;
+    const overview = createWeeklyTaskOverview({
+      readOverview: bindWeeklyTaskReader(PluginAPI),
+      readLinks: () => readListLinks(),
+      drafts,
+      publish(view) {
+        setWeekly(view);
+        const endUtc = view.week?.endUtc;
+        if (endUtc === boundary) return;
+        clearTimeout(boundaryTimer);
+        boundary = endUtc;
+        if (endUtc !== undefined) boundaryTimer = setTimeout(refresh, Math.max(0, endUtc - now()));
+      },
+    });
     showEditors();
 
     function showEditors() {
@@ -122,7 +149,7 @@ function View() {
         });
     }
 
-    async function publish(snapshot: ReadSnapshot) {
+    async function publish(snapshot: ReadSnapshot, readReferences = host.readBaseReferences) {
       const stamp = stamps.get(snapshot) ?? 0;
       const latest = () => active && stamp >= displayed;
       const listed = await drafts.list();
@@ -131,7 +158,7 @@ function View() {
       displayed = stamp;
       setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
       setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : hookFailure);
-      void publishReferences(snapshot, listed.keys, latest);
+      void publishReferences(snapshot, listed.keys, latest, readReferences);
       return { keys: listed.keys, measurementDrafts };
     }
 
@@ -139,9 +166,10 @@ function View() {
       snapshot: ReadSnapshot,
       draftKeys: readonly string[],
       latest: () => boolean,
+      readReferences: typeof host.readBaseReferences,
     ) {
       try {
-        const references = await host.readBaseReferences();
+        const references = await readReferences();
         const linked = await resolveLinkedReferences(snapshot, references, draftKeys, (key) =>
           drafts.read(key),
         );
@@ -152,23 +180,29 @@ function View() {
     }
 
     async function load(initial = false) {
+      const requested = selection;
       try {
         const key = editor.view().key;
         const updateOpen = editor.beginRefresh();
         const updateMeasurements = measurements.beginRefresh();
         const draftKey = measurements.view().draftKey;
-        const result = await facade.read([...(key ? [key] : []), ...(draftKey ? [draftKey] : [])]);
+        const pending = facade.read([...(key ? [key] : []), ...(draftKey ? [draftKey] : [])]);
+        let references: ReturnType<typeof host.readBaseReferences> | undefined;
+        const readReferences = () => (references ??= host.readBaseReferences());
+        readListLinks = async () => ({ state: await pending, references: await readReferences() });
+        void overview.refresh();
+        const result = await pending;
         const [listed] = await Promise.all([
-          publish(result),
+          publish(result, readReferences),
           updateOpen(result),
           updateMeasurements(result),
         ]);
         if (initial && listed && result.readOnlyReason === enumerationTimeout) void load();
         const wipe = recordAt(result, WIPE_KEY)?.ver;
-        if (initial && listed?.keys[0] && wipe) {
+        const first = listed?.keys.find((key) => !key.startsWith('weekly:'));
+        if (initial && listed && first && wipe) {
           const handled = await drafts.readWipeVersion().catch(() => undefined);
-          if (active && !editor.view().key && wipe !== handled) {
-            const first = listed.keys[0];
+          if (active && selection === requested && !editor.view().key && wipe !== handled) {
             const measurement = listed.measurementDrafts.find(({ key }) => key === first);
             await openCard(measurement?.krKey ?? first, measurement?.key);
           }
@@ -180,6 +214,9 @@ function View() {
 
     function refresh() {
       if (active) void load();
+    }
+    function refreshVisible() {
+      if (document.visibilityState === 'visible') refresh();
     }
     async function openCard(key: string, draftKey?: string) {
       const requested = ++selection;
@@ -200,6 +237,12 @@ function View() {
       load: refresh,
       open(key) {
         void openCard(key);
+      },
+      openTask(taskId) {
+        const requested = ++selection;
+        void host.selectTask(taskId).catch(() => {
+          if (active && selection === requested) setMessage('Не удалось открыть задачу.');
+        });
       },
       openMeasurement(key, krKey) {
         void openCard(krKey, key);
@@ -245,6 +288,7 @@ function View() {
         });
       },
     });
+    document.addEventListener('visibilitychange', refreshVisible);
     void load(true);
     const draftWatch = setInterval(() => {
       void editor.checkDraft();
@@ -252,7 +296,10 @@ function View() {
     }, 500);
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', refreshVisible);
+      clearTimeout(boundaryTimer);
       clearInterval(draftWatch);
+      overview.close();
       measurements.close();
       editor.close();
     };
@@ -269,12 +316,14 @@ function View() {
       measurementView={measurementView}
       records={data ? goalRecords(data.snapshot) : {}}
       links={links}
+      weekly={weekly}
       draftKeys={data?.draftKeys ?? []}
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}
       message={message}
       open={open}
       refresh={actions.load}
+      openTask={actions.openTask}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
       resolveWipe={actions.resolveWipe}

@@ -188,6 +188,7 @@ export function createHostFacade() {
     read: readRecords,
     readBaseReferences,
     linkedRecordKey,
+    selectTask: (taskId: string) => PluginAPI.selectTask(taskId),
     readSaveState(keys: string[]): Promise<SaveState> {
       return PluginAPI.getSyncedDataSaveState(keys);
     },

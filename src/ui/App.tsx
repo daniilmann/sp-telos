@@ -3,10 +3,12 @@ import type { GoalEditor } from '../app/goal-editor';
 import type { KrValueEditor, listKrValueDrafts } from '../app/kr-values';
 import type { GoalRecord } from '../core/goals';
 import type { LinkedReferences } from '../app/initiative-task-links';
+import type { WeeklyTaskOverviewView } from '../app/weekly-task-overview';
 import { LinkForm, LinkLists } from './links/LinkForms';
 import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker';
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
+import { WeeklyTaskOverview } from './weekly/WeeklyTaskOverview';
 
 interface AppProps {
   readonly editor: GoalEditor;
@@ -18,7 +20,9 @@ interface AppProps {
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
+  readonly weekly: WeeklyTaskOverviewView | undefined;
   readonly refresh: () => void;
+  readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
   readonly draftKeys: readonly string[];
@@ -39,7 +43,9 @@ export function App({
   resolveWipe,
   records,
   links,
+  weekly,
   refresh,
+  openTask,
   openSource,
   discard,
   draftKeys,
@@ -195,6 +201,7 @@ export function App({
               </ul>
             </section>
           )}
+          <WeeklyTaskOverview view={weekly} {...{ openTask, openSource }} />
           <LinkLists {...{ links, open, openSource, discard }} />
         </div>
       )}

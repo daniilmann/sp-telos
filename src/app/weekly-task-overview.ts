@@ -5,7 +5,7 @@ import type { BaseReferences } from '../platform/base-references';
 import type { Draft, DraftStore } from '../platform/draft-store';
 import { editorRecordAt, recordAt } from './commands';
 
-type TaskIdentity = Readonly<Pick<Task, 'id' | 'title'>>;
+type TaskIdentity = Readonly<Pick<Task, 'id'> & Partial<Pick<Task, 'title'>>>;
 const weeklyStates = ['backlog', 'planned', 'closed', 'cancelled'] as const;
 type WeeklyState = (typeof weeklyStates)[number];
 
@@ -19,11 +19,29 @@ interface ReturnFact {
   readonly reason?: string;
 }
 
-interface WeeklyTask extends TaskIdentity {
-  readonly state: WeeklyState;
+interface TransitionReason {
+  readonly transitionId: string;
+  readonly reason: string;
+}
+
+export interface OverviewTaskProperties extends TaskIdentity {
   readonly deadline?: string;
+  readonly deadlineAt?: number;
   readonly priority?: Priority | PriorityName | null;
+}
+
+interface WeeklyTask extends OverviewTaskProperties {
+  readonly state: WeeklyState;
   readonly lastReturn?: ReturnFact;
+  readonly cancellation?: TransitionReason;
+  readonly lastAdjustment?: TransitionReason;
+}
+
+export interface OverviewWeek {
+  readonly startUtc: number;
+  readonly endUtc: number;
+  readonly endDate: string;
+  readonly zone: string;
 }
 
 interface WeeklyTaskSet {
@@ -36,12 +54,13 @@ export type WeeklyOverviewRead =
       readonly kind: 'weekly';
       readonly active: WeeklyTaskSet;
       readonly archive: WeeklyTaskSet;
+      readonly week?: OverviewWeek;
       readonly readOnlyReason?: string;
     }
   | {
       readonly kind: 'legacy';
-      readonly active: readonly TaskIdentity[];
-      readonly archived: readonly TaskIdentity[];
+      readonly active: readonly OverviewTaskProperties[];
+      readonly archived: readonly OverviewTaskProperties[];
     };
 
 interface LinkInputs {
@@ -61,10 +80,15 @@ interface TaskLinks {
 }
 
 interface OverviewRow extends TaskIdentity {
+  readonly title: string;
+  readonly taskUnavailable?: true;
   readonly archived: boolean;
   readonly deadline?: string;
+  readonly deadlineAt?: number;
   readonly priority?: Priority;
   readonly lastReturn?: ReturnFact;
+  readonly cancellation?: TransitionReason;
+  readonly lastAdjustment?: TransitionReason;
   readonly links?: TaskLinks;
   readonly draft?: Draft;
   readonly stale?: true;
@@ -73,6 +97,7 @@ interface OverviewRow extends TaskIdentity {
 export interface WeeklyTaskOverviewView {
   readonly groups: Readonly<Record<WeeklyState, readonly OverviewRow[]>>;
   readonly legacyRows?: readonly OverviewRow[];
+  readonly week?: OverviewWeek;
   readonly activeComplete?: boolean;
   readonly archiveComplete?: boolean;
   readonly readOnlyReason?: string;
@@ -89,7 +114,7 @@ interface OverviewDependencies {
   readonly publish: (view: WeeklyTaskOverviewView) => void;
 }
 
-const legacyReason = 'Эта версия приложения не поддерживает недельные действия.';
+const legacyReason = 'Только чтение. Эта версия приложения не поддерживает недельные действия.';
 const readError = 'Не удалось обновить недельный обзор.';
 const draftError = 'Не удалось прочитать локальные черновики.';
 
@@ -153,12 +178,20 @@ export function projectWeeklyTaskOverview(
 ): WeeklyTaskOverviewView {
   const groups = emptyGroups();
   const metadata = taskMetadata(links.state);
-  const baseRow = ({ id, title }: TaskIdentity, archived: boolean): OverviewRow => {
-    const meta = metadata.get(`task:${id}`);
+  const baseRow = (task: OverviewTaskProperties, archived: boolean): OverviewRow => {
+    const { id, deadline, deadlineAt, priority: rawPriority } = task;
+    const source = `task:${id}`;
+    const title = links.references.tasks?.[source]?.title ?? task.title;
+    const meta = metadata.get(source);
+    const priority = typeof rawPriority === 'string' ? priorities[rawPriority] : rawPriority;
     return {
       id,
-      title,
+      title: title || 'Недоступно',
+      ...(!title && { taskUnavailable: true }),
       archived,
+      ...(deadline !== undefined && { deadline }),
+      ...(deadlineAt !== undefined && { deadlineAt }),
+      ...(priority != null && { priority }),
       ...(meta && { links: resolveTaskLinks(meta, links) }),
     };
   };
@@ -174,17 +207,17 @@ export function projectWeeklyTaskOverview(
   }
 
   for (const { task, archived } of uniqueTasks(read.active.tasks, read.archive.tasks)) {
-    const { deadline, lastReturn, priority: rawPriority } = task;
-    const priority = typeof rawPriority === 'string' ? priorities[rawPriority] : rawPriority;
+    const { lastReturn, cancellation, lastAdjustment } = task;
     groups[task.state].push({
       ...baseRow(task, archived),
-      ...(deadline !== undefined && { deadline }),
-      ...(priority != null && { priority }),
       ...(lastReturn && { lastReturn }),
+      ...(task.state === 'cancelled' && cancellation && { cancellation }),
+      ...(lastAdjustment && { lastAdjustment }),
     });
   }
   return {
     groups,
+    ...(read.week && { week: read.week }),
     activeComplete: read.active.complete,
     archiveComplete: read.archive.complete,
     ...(read.readOnlyReason !== undefined && { readOnlyReason: read.readOnlyReason }),
