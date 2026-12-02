@@ -47,7 +47,6 @@ export function canRestoreArchive(row: WeeklyActionRow | undefined): row is Week
     row?.source === 'archive' &&
     row.lifecycleToken &&
     row.writeAvailability.available &&
-    sourceStates.reopen.includes(row.state) &&
     row.availableActions.includes('reopen'),
   );
 }
@@ -130,7 +129,7 @@ export function sameTarget(
     row.taskId === intent.taskId &&
     row.source === (intentRestoreToken ? 'archive' : 'active') &&
     intentRestoreToken === restoreToken &&
-    sourceStates[intent.kind].includes(row.state) &&
+    (intentRestoreToken !== undefined || sourceStates[intent.kind].includes(row.state)) &&
     row.lifecycleToken === intent.expectedToken &&
     (intent.kind !== 'setPriority' || row.priorityToken === intent.expectedPriorityToken) &&
     (intent.kind !== 'plan' || canonicalJson(exactWeek(week)) === canonicalJson(intent.week))

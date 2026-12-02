@@ -21,7 +21,7 @@ function RestoreParticipants({ selection }: { readonly selection: Selection }) {
     <ul class="list">
       {selection.participants.map(({ taskId, title, state, active, young, old }) => (
         <li key={taskId}>
-          <strong>{title}</strong>
+          <strong>{title ?? taskId}</strong>
           <div>
             {active === 'set' ? 'Восстановить' : 'Оставить активной'} · {stateLabels[state]}
             {young === 'remove' && ' · Убрать из недавнего архива'}
@@ -36,7 +36,19 @@ function RestoreParticipants({ selection }: { readonly selection: Selection }) {
 function sameSelection(shown: Selection, current: Selection): boolean {
   return (
     shown.target.restoreToken === current.target.restoreToken &&
-    shown.target.row.lifecycleToken === current.target.row.lifecycleToken
+    shown.target.row.lifecycleToken === current.target.row.lifecycleToken &&
+    shown.participants.length === current.participants.length &&
+    shown.participants.every(({ taskId, title, state, active, young, old }, index) => {
+      const participant = current.participants[index];
+      return (
+        taskId === participant?.taskId &&
+        (title === undefined || title === participant.title) &&
+        state === participant.state &&
+        active === participant.active &&
+        young === participant.young &&
+        old === participant.old
+      );
+    })
   );
 }
 

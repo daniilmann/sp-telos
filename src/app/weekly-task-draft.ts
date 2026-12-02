@@ -154,6 +154,7 @@ const rejectedCommands = new Set([
   'requestIdConflict',
   'missingTask',
   'staleTask',
+  'ambiguousRestore',
   'staleWeek',
   'uncertainTime',
   'incompleteSnapshot',

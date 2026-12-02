@@ -293,6 +293,7 @@ function View() {
           bindWeeklyArchiveRestore(
             weeklyDraft,
             host.readWeeklyOverview,
+            () => host.readBaseReferences(['tasks']),
             () => {
               if (active && !editorOpen) return latestWeekly;
             },
