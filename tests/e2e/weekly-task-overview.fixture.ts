@@ -6,6 +6,7 @@ import type {
   WeeklyActionRow,
   WeeklyIntentMethods,
   WeeklyIntentRequest,
+  WeeklyPriority,
   WeeklyState,
   WeeklyTaskSaveState,
 } from '../../src/platform/weekly-task-api';
@@ -26,7 +27,19 @@ export const uncertain = /предварительн|неопредел[её]н|
 type TimeStatus = 'confirmed' | 'localEstimate' | 'crossesWeekBoundary';
 type BoundaryResponse = 'fresh' | 'stale' | 'error';
 type ReadResult = 'old week' | 'new week' | 'read error';
-type ActiveTask = { state: WeeklyState; token: string; missing?: boolean };
+type PriorityMode = 'writable' | 'legacy' | 'missingSender';
+type ActiveTask = {
+  state: WeeklyState;
+  token: string;
+  missing?: boolean;
+  priorityMode?: PriorityMode;
+};
+
+export const neighborId = 'check-delivery';
+export const neighborTitle = 'Проверить поставку';
+export const firstPriorityToken = 'priority';
+
+type AcceptedPriority = { ref: AcceptedRef['ref']; savedAt?: number };
 
 const activeActions = {
   backlog: ['plan', 'close', 'cancel'],
@@ -45,6 +58,10 @@ declare global {
       setRowVisible(visible: boolean): void;
       reviseRow(token: string, reason: string): void;
       finishSave(confirmed?: boolean): void;
+    };
+    weeklyPriorityHost: {
+      revise(priority: WeeklyPriority, lifecycleToken: string, priorityToken: string): void;
+      confirm(opId: string, savedAt: number): void;
     };
   }
 }
@@ -102,6 +119,11 @@ export async function openOverview(
       const state = fixture.activeTask?.state ?? 'backlog';
       let rowVisible = fixture.activeTask?.missing !== true;
       let lifecycleToken = fixture.activeTask?.token ?? 'lifecycle';
+      const priorityMode = fixture.activeTask?.priorityMode;
+      let priority: WeeklyPriority = priorityMode === 'missingSender' ? 2 : null;
+      let priorityToken = fixture.firstPriorityToken;
+      let currentPriorityOp: string | undefined;
+      const priorityOps = new Map<string, AcceptedPriority>();
       let lastAdjustment: { transitionId: string; reason: string } | null = null;
       const writeAvailability = fixture.activeTask
         ? ({ available: true } as const)
@@ -120,6 +142,20 @@ export async function openOverview(
           );
         };
       });
+      window.weeklyPriorityHost = {
+        revise(value, nextLifecycleToken, nextPriorityToken) {
+          priority = value;
+          lifecycleToken = nextLifecycleToken;
+          priorityToken = nextPriorityToken;
+          currentPriorityOp = undefined;
+          hookEvents.dispatchEvent(new Event('anyTaskUpdate'));
+        },
+        confirm(opId, savedAt) {
+          const operation = priorityOps.get(opId);
+          if (!operation) throw new Error(`Unknown priority operation: ${opId}`);
+          operation.savedAt = savedAt;
+        },
+      };
       window.weeklyActionHost = {
         sent,
         opened,
@@ -133,25 +169,80 @@ export async function openOverview(
         },
         finishSave,
       };
+      function readPrioritySave(acceptedRef: AcceptedRef['ref']): WeeklyTaskSaveState {
+        const operation = priorityOps.get(acceptedRef.opId);
+        if (operation?.ref.resultId !== acceptedRef.resultId)
+          return { state: 'unknown', sync: 'ok' };
+        if (currentPriorityOp !== acceptedRef.opId) return { state: 'superseded', sync: 'ok' };
+        return operation.savedAt === undefined
+          ? { state: 'pending', sync: 'ok' }
+          : {
+              state: 'saved',
+              sync: 'ok',
+              resultId: acceptedRef.resultId,
+              savedAt: operation.savedAt,
+            };
+      }
+
       const weeklyWrites: WeeklyIntentMethods = {
         sendWeeklyTaskIntent(request, messageId) {
           sent.push({ request, messageId });
+          const { intent } = request;
+          if (intent.kind === 'setPriority') {
+            if (
+              priorityMode !== 'writable' ||
+              intent.taskId !== task.id ||
+              request.mode !== 'submit' ||
+              intent.expectedToken !== lifecycleToken ||
+              intent.expectedPriorityToken !== priorityToken
+            )
+              return Promise.resolve({ state: 'unknown' });
+            const revision = String(priorityOps.size + 1);
+            const accepted = {
+              opId: `priority-op-${revision}`,
+              resultId: `priority-result-${revision}`,
+            };
+            priorityOps.set(accepted.opId, { ref: accepted });
+            currentPriorityOp = accepted.opId;
+            priority = intent.priority;
+            priorityToken = `priority-after-${revision}`;
+            hookEvents.dispatchEvent(new Event('anyTaskUpdate'));
+            return Promise.resolve({ state: 'accepted', ref: accepted });
+          }
           return Promise.resolve({ state: 'accepted', ref });
         },
         async getWeeklyTaskSaveState(acceptedRef) {
           saveReads.push(acceptedRef);
-          return saveState;
+          return acceptedRef.opId === ref.opId ? saveState : readPrioritySave(acceptedRef);
         },
         async applyWeeklyTaskSave(candidate, attempt) {
           const guard = new AbortController();
-          if ((await saveState) !== candidate || !attempt.isCurrent())
-            return { state: 'unknown', reason: 'proof' };
+          function checkPriorityCandidate() {
+            const accepted = saveReads.at(-1);
+            if (!accepted) return false;
+            const current = readPrioritySave(accepted);
+            return (
+              current.state === 'saved' &&
+              current.resultId === candidate.resultId &&
+              current.savedAt === candidate.savedAt
+            );
+          }
+          const exact =
+            candidate.resultId === ref.resultId
+              ? (await saveState) === candidate
+              : checkPriorityCandidate();
+          if (!exact || !attempt.isCurrent()) return { state: 'unknown', reason: 'proof' };
           const probe = await attempt.prepare(guard.signal);
           if (!probe) return { state: 'unknown', reason: 'inactive' };
           return new Promise((resolve) => {
             probe(
               guard.signal,
               (draft) => {
+                if (candidate.resultId !== ref.resultId && !checkPriorityCandidate()) {
+                  resolve({ state: 'unknown', reason: 'proof' });
+                  guard.abort();
+                  return undefined;
+                }
                 if (
                   draft.kind === 'absent' ||
                   (draft.kind === 'matched' && draft.enqueueDelete())
@@ -174,10 +265,16 @@ export async function openOverview(
           });
         },
       };
+      const neighbor = { ...task, id: fixture.neighborId, title: fixture.neighborTitle };
+      const tasks = priorityMode === 'writable' ? [task, neighbor] : [task];
+      if (priorityMode === 'legacy') Object.assign(task, { priority: 'high' });
+      const { sendWeeklyTaskIntent, ...weeklyReceiptMethods } = weeklyWrites;
+      const availableActions = fixture.activeTask ? fixture.activeActions[state] : [];
       Object.assign(window, {
         PluginAPI: {
-          ...(fixture.activeTask && weeklyWrites),
-          getTasks: () => Promise.resolve([task]),
+          ...(fixture.activeTask && weeklyReceiptMethods),
+          ...(fixture.activeTask && priorityMode !== 'missingSender' && { sendWeeklyTaskIntent }),
+          getTasks: () => Promise.resolve(tasks),
           getArchivedTasks: () => Promise.resolve([]),
           selectTask: (id: string) => {
             opened.push(id);
@@ -220,7 +317,7 @@ export async function openOverview(
                       state,
                       deadlineDay: null,
                       deadlineWithTime: null,
-                      priority: null,
+                      priority,
                       cancellation:
                         state === 'cancelled'
                           ? { transitionId: 'host-cancellation', reason: 'Поставка отменена' }
@@ -235,16 +332,39 @@ export async function openOverview(
                         reason: fixture.returnReason,
                       },
                       lifecycleToken,
-                      priorityToken: 'priority',
+                      priorityToken,
                       writeAvailability,
-                      availableActions: fixture.activeTask ? fixture.activeActions[state] : [],
+                      availableActions:
+                        priorityMode && priorityMode !== 'legacy'
+                          ? [...availableActions, 'setPriority']
+                          : availableActions,
                     },
+                    ...(priorityMode === 'writable'
+                      ? [
+                          {
+                            taskId: neighbor.id,
+                            source: 'active',
+                            state: 'backlog',
+                            deadlineDay: null,
+                            deadlineWithTime: null,
+                            priority: null,
+                            cancellation: null,
+                            lastAdjustment: null,
+                            lastReturn: null,
+                            lifecycleToken: 'neighbor-lifecycle',
+                            priorityToken: 'neighbor-priority',
+                            writeAvailability,
+                            availableActions: fixture.activeActions.backlog,
+                          },
+                        ]
+                      : []),
                   ]
                 : [],
             });
           },
         },
       });
+      if (priorityMode === 'legacy') Reflect.deleteProperty(PluginAPI, 'getWeeklyTaskOverview');
       window.addEventListener('message', ({ data }) => {
         if (data?.type === 'PLUGIN_MESSAGE' && data.message.cmd === 'compatibility') {
           window.postMessage(
@@ -260,6 +380,9 @@ export async function openOverview(
       zone,
       taskTitle,
       taskId,
+      neighborId,
+      neighborTitle,
+      firstPriorityToken,
       oldEndDate,
       newEndDate,
       returnDate,
@@ -275,6 +398,13 @@ export async function openOverview(
   if (!activeTask) await page.clock.runFor(250);
 
   const overview = page.getByRole('region', { name: 'Недельный обзор' });
-  await expect(overview.getByText(oldEndDate)).toBeVisible();
+  await expect(
+    overview.getByText(
+      activeTask?.priorityMode === 'legacy'
+        ? 'Только чтение. Эта версия приложения не поддерживает недельные действия.'
+        : oldEndDate,
+      { exact: true },
+    ),
+  ).toBeVisible();
   return overview;
 }
