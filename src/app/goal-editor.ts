@@ -40,6 +40,7 @@ export function createGoalEditor({
   onChange,
   onRead,
   readForStatus,
+  isCurrentRead,
 }: GoalEditorDependencies) {
   const initial: EditorView = { key: '', baseVer: absent, intent: recordIntent(), errors: [] };
   let view = initial;
@@ -65,6 +66,7 @@ export function createGoalEditor({
       if (patch.wipe) cancelScheduledSave();
       update(patch);
     },
+    isCurrentRead,
   );
   const status = createSaveStatus({
     read: readForStatus ?? ((keys) => facade.read(keys)),

@@ -2,6 +2,7 @@
 import type { ApplyingQuery, Command, CompatibilityQuery } from '../app/commands';
 import {
   createHostFacade,
+  enumerationTimeout,
   newId,
   type EditorFacade,
   type HandoffObserver,
@@ -54,6 +55,23 @@ export function send(
   options: SendOptions = {},
 ): Promise<unknown> {
   return sendRequest(message, options);
+}
+
+export async function readCompatibleSnapshot(raw: Promise<ReadSnapshot>): Promise<ReadSnapshot> {
+  const failure = 'Только чтение. Не удалось проверить совместимость основы.';
+  const compatibility = send({ cmd: 'compatibility' }).then(
+    (reason) => {
+      if (reason === null) return undefined;
+      return typeof reason === 'string' && reason ? reason : failure;
+    },
+    () => failure,
+  );
+  const [result, reason] = await Promise.all([raw, compatibility]);
+  const readOnlyReason =
+    [result.readOnlyReason, reason].find((issue) => issue && issue !== enumerationTimeout) ??
+    result.readOnlyReason ??
+    reason;
+  return readOnlyReason ? { ...result, readOnlyReason } : result;
 }
 
 function sendRequest(

@@ -23,10 +23,11 @@ import {
   enumerationTimeout,
   newId,
   now,
+  observeEmptyDraftWipe,
   type EditorFacade,
   type ReadSnapshot,
 } from './platform/facade';
-import { send } from './platform/iframe-messaging';
+import { readCompatibleSnapshot, send } from './platform/iframe-messaging';
 import { App } from './ui/App';
 
 type RefreshHook = PluginHooks.DATA_CHANGED | PluginHooks.PERSISTED_DATA_CHANGED;
@@ -87,6 +88,7 @@ function View() {
   useEffect(() => {
     let active = true;
     let readNumber = 0;
+    let completed = 0;
     let selection = 0;
     let displayed = 0;
     let rawCompleted = 0;
@@ -120,14 +122,6 @@ function View() {
     ): Promise<ReadSnapshot> {
       const stamp = ++readNumber;
       protectedReads.refresh();
-      const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
-      const compatibility = send({ cmd: 'compatibility' }).then(
-        (reason) => {
-          if (reason === null) return undefined;
-          return typeof reason === 'string' && reason ? reason : compatibilityFailure;
-        },
-        () => compatibilityFailure,
-      );
       const raw = host.read(keys);
       if (observeRaw) {
         void raw.then(
@@ -139,22 +133,20 @@ function View() {
           },
         );
       }
-      const [result, reason] = await Promise.all([raw, compatibility]);
-      const readOnlyReason =
-        [result.readOnlyReason, reason].find((issue) => issue && issue !== enumerationTimeout) ??
-        result.readOnlyReason ??
-        reason;
-      const snapshot = readOnlyReason ? { ...result, readOnlyReason } : result;
+      const snapshot = await readCompatibleSnapshot(raw);
+      completed = Math.max(completed, stamp);
       stamps.set(snapshot, stamp);
       return snapshot;
     }
 
+    const isCurrentRead = (snapshot: ReadSnapshot) => active && stamps.get(snapshot) === completed;
     const editor = createGoalEditor({
       facade,
       drafts,
       now,
       newId,
       readForStatus: host.read,
+      isCurrentRead,
       onRead(snapshot) {
         void publish(snapshot);
       },
@@ -183,10 +175,12 @@ function View() {
       setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
     }
 
-    async function publish(snapshot: ReadSnapshot, sameRoute = () => true) {
+    async function publish(snapshot: ReadSnapshot, sameRoute = () => true, initial = false) {
       const stamp = stamps.get(snapshot) ?? 0;
       const latest = () => active && sameRoute() && stamp >= displayed;
       const listed = await drafts.list();
+      if (initial && !editor.view().key && !listed.failed && listed.keys.length === 0)
+        await observeEmptyDraftWipe(drafts, snapshot, () => latest() && isCurrentRead(snapshot));
       const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
       if (!latest()) return;
       displayed = stamp;
@@ -225,7 +219,7 @@ function View() {
         const keys = [...(key ? [key] : []), ...(draftKey ? [draftKey] : [])];
         const result = await readWithCompatibility(keys, observeQuarterRead);
         const [listed] = await Promise.all([
-          publish(result, fromQuarter ? sameRoute : undefined),
+          publish(result, fromQuarter ? sameRoute : undefined, initial),
           updateOpen(result),
           updateMeasurements(result),
         ]);

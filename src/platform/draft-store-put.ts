@@ -40,3 +40,50 @@ export function putDraft(
     transaction.abort();
   };
 }
+
+export function claimDraft(
+  connection: Promise<IDBDatabase>,
+  storeName: string,
+  key: string,
+  draft: Draft,
+  applicable: () => boolean,
+  timeout: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let transaction: IDBTransaction | undefined;
+    let expired = false;
+    const finish = (committed: boolean) => {
+      clearTimeout(timer);
+      resolve(committed);
+    };
+    const timer = setTimeout(() => {
+      expired = true;
+      try {
+        transaction?.abort();
+      } catch {
+        // A completed transaction cannot be aborted; leave its source intact.
+      }
+      finish(false);
+    }, timeout);
+    void connection
+      .then((database) => {
+        if (expired || !applicable()) {
+          finish(false);
+          return;
+        }
+        transaction = database.transaction(storeName, 'readwrite');
+        transaction.oncomplete = () => {
+          finish(true);
+        };
+        transaction.onabort = () => {
+          finish(false);
+        };
+        putDraft(transaction, transaction.objectStore(storeName), key, draft, {
+          claim: applicable,
+        });
+      })
+      .catch(() => {
+        finish(false);
+      });
+  });
+}

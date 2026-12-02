@@ -238,6 +238,18 @@ export async function handleDraftWipe(
   return (await drafts.flush()).ok;
 }
 
+export async function observeEmptyDraftWipe(
+  drafts: DraftStore,
+  snapshot: ReadSnapshot,
+  stillCurrent: () => boolean,
+): Promise<void> {
+  if (snapshot.readOnlyReason || snapshot.unreadKeys?.length) return;
+  const raw = snapshot.entries[WIPE_KEY];
+  if (raw === undefined) return;
+  const marker = decodeRecord(WIPE_KEY, raw);
+  if (marker.ok) await drafts.observeEmptyWipe(marker.value.ver, stillCurrent);
+}
+
 export async function removeConfirmedDraft(
   drafts: DraftStore,
   key: string,

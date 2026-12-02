@@ -1,5 +1,6 @@
 import { canonicalJson } from '../core/records';
-import { putDraft } from './draft-store-put';
+import { claimDraft, putDraft } from './draft-store-put';
+import { markEmptyDraftStore } from './draft-store-wipe';
 
 const DATABASE_NAME = 'sp-telos-drafts';
 const STORE_NAME = 'drafts';
@@ -46,6 +47,7 @@ export interface DraftStore {
   flush(): Promise<FlushResult>;
   readWipeVersion(): Promise<string | undefined>;
   writeWipeVersion(version: string): void;
+  observeEmptyWipe(version: string, stillCurrent: () => boolean): Promise<void>;
 }
 
 type Factory = Pick<IDBFactory, 'open'>;
@@ -181,6 +183,7 @@ function query<T>(
 export function createDraftStore(factory?: Factory): DraftStore {
   const pending = new Map<string, Pending>();
   const claims = new Set<string>();
+  let writeRevision = 0;
   let connection: Promise<IDBDatabase> | undefined;
   let activeFlush: Promise<FlushResult> | undefined;
   let checkFlush: (() => void) | undefined;
@@ -235,6 +238,7 @@ export function createDraftStore(factory?: Factory): DraftStore {
   }
 
   function enqueue(key: string, value: Value, condition?: Condition): void {
+    writeRevision++;
     const previous = pending.get(key);
     if (previous?.condition && !previous.running) previous.condition.outcome.state = 'skipped';
     const intent = {
@@ -343,10 +347,18 @@ export function createDraftStore(factory?: Factory): DraftStore {
     },
     async claim(key, draft) {
       if (key === WIPE_VERSION_KEY || pending.has(key) || claims.has(key)) return false;
+      writeRevision++;
       claims.add(key);
       try {
-        if (!(await claimDraft(database(), key, structuredClone(draft), () => !pending.has(key))))
-          return false;
+        const claimed = await claimDraft(
+          database(),
+          STORE_NAME,
+          key,
+          structuredClone(draft),
+          () => !pending.has(key),
+          FLUSH_TIMEOUT_MS,
+        );
+        if (!claimed) return false;
         return (await flush()).ok && !pending.has(key);
       } finally {
         claims.delete(key);
@@ -378,59 +390,38 @@ export function createDraftStore(factory?: Factory): DraftStore {
       return outcome;
     },
     async readWipeVersion() {
-      const intent = pending.get(WIPE_VERSION_KEY);
-      if (intent && typeof intent.value === 'string') return intent.value;
       const stored = await query<unknown>(await database(), (store) => store.get(WIPE_VERSION_KEY));
-      const value = pending.get(WIPE_VERSION_KEY)?.value ?? stored;
-      return typeof value === 'string' ? value : undefined;
+      return typeof stored === 'string' ? stored : undefined;
     },
     writeWipeVersion(version) {
       enqueue(WIPE_VERSION_KEY, version);
     },
-  };
-}
-
-function claimDraft(
-  connection: Promise<IDBDatabase>,
-  key: string,
-  draft: Draft,
-  applicable: () => boolean,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let transaction: IDBTransaction | undefined;
-    let expired = false;
-    const finish = (committed: boolean) => {
-      clearTimeout(timer);
-      resolve(committed);
-    };
-    const timer = setTimeout(() => {
-      expired = true;
+    async observeEmptyWipe(version, stillCurrent) {
+      const observed = writeRevision;
+      const current = () =>
+        writeRevision === observed && pending.size === 0 && claims.size === 0 && stillCurrent();
+      if (!current()) return;
       try {
-        transaction?.abort();
-      } catch {
-        // A completed transaction cannot be aborted; leave its source intact.
-      }
-      finish(false);
-    }, FLUSH_TIMEOUT_MS);
-    void connection
-      .then((database) => {
-        if (expired || !applicable()) {
-          finish(false);
+        const db = await database();
+        const stored = await query<unknown>(db, (store) => store.get(WIPE_VERSION_KEY));
+        if (
+          !current() ||
+          stored === version ||
+          (stored !== undefined && typeof stored !== 'string')
+        )
           return;
-        }
-        transaction = database.transaction(STORE_NAME, 'readwrite');
-        transaction.oncomplete = () => {
-          finish(true);
-        };
-        transaction.onabort = () => {
-          finish(false);
-        };
-        putDraft(transaction, transaction.objectStore(STORE_NAME), key, draft, {
-          claim: applicable,
-        });
-      })
-      .catch(() => {
-        finish(false);
-      });
-  });
+        await markEmptyDraftStore(
+          db,
+          STORE_NAME,
+          WIPE_VERSION_KEY,
+          version,
+          stored,
+          current,
+          FLUSH_TIMEOUT_MS,
+        );
+      } catch {
+        // An unconfirmed observation leaves the owner decision available.
+      }
+    },
+  };
 }
