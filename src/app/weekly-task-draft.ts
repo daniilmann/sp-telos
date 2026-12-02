@@ -17,20 +17,13 @@ import type {
   WeeklyTaskSaveState,
   WeeklyWeek,
 } from '../platform/weekly-task-api';
+import {
+  createWeeklyDraftAttempts,
+  type Attempt,
+  type WeeklyDraftStatus,
+} from './weekly-draft-attempts';
 
-type Status =
-  | {
-      readonly state: 'unknown';
-      readonly draftError?: true;
-      readonly checking?: true;
-      readonly retryOnly?: true;
-    }
-  | { readonly state: 'pending' | 'retry' | 'superseded' | 'changed' | 'waiting' | 'rejected' };
-
-export type WeeklyDraftStatus = { readonly taskId: string } & (
-  | Status
-  | { readonly state: 'saved'; readonly savedAt: number }
-);
+export { offersPlan, type WeeklyDraftStatus } from './weekly-draft-attempts';
 
 const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
@@ -61,13 +54,6 @@ interface DraftIntent {
 type Action =
   | { readonly kind: 'plan'; readonly target: PlanTarget }
   | { readonly kind: 'resume' | 'retry' };
-
-interface Attempt {
-  readonly taskId: string;
-  readonly signal: AbortSignal;
-  readonly isCurrent: () => boolean;
-  readonly status: (value: Status) => void;
-}
 
 function exactWeek({ startUtc, endUtc, endDate, zone }: WeeklyWeek): WeeklyWeek {
   return { startUtc, endUtc, endDate, zone };
@@ -169,20 +155,16 @@ export function createWeeklyTaskDraft({
   currentPlan,
 }: Dependencies) {
   const intents = new Map<string, DraftIntent>();
-  const attempts = new Map<string, AbortController>();
+  const attempts = createWeeklyDraftAttempts(onStatus);
   let closed = false;
 
-  async function run(taskId: string, action: Action): Promise<void> {
-    if (closed || attempts.has(taskId)) return;
-    const controller = new AbortController();
-    attempts.set(taskId, controller);
-    const isCurrent = () => !closed && attempts.get(taskId) === controller;
-    const status = (value: Status) => {
-      if (isCurrent()) onStatus({ taskId, ...value });
-    };
-    const attempt: Attempt = { taskId, signal: controller.signal, isCurrent, status };
-    status({ state: 'pending' });
+  function run(taskId: string, action: Action): Promise<void> {
+    if (closed) return Promise.resolve();
+    return attempts.run(taskId, (attempt) => execute(attempt, action), action.kind === 'plan');
+  }
 
+  async function execute(attempt: Attempt, action: Action): Promise<void> {
+    const { taskId, isCurrent, status } = attempt;
     try {
       const request = await loadIntent(attempt, action);
       if (!request || !isCurrent() || request.phase === 'changed') return;
@@ -217,9 +199,6 @@ export function createWeeklyTaskDraft({
       await poll(request, request.ref, attempt);
     } catch {
       status(retryOnly);
-    } finally {
-      controller.abort();
-      if (attempts.get(taskId) === controller) attempts.delete(taskId);
     }
   }
 
@@ -350,7 +329,7 @@ export function createWeeklyTaskDraft({
             if (isCurrent() && !application.applied && confirmed.resultId === ref.resultId) {
               application.applied = true;
               request.phase = 'settled';
-              onStatus({ taskId, state: 'saved', savedAt: confirmed.savedAt });
+              status({ state: 'saved', savedAt: confirmed.savedAt });
             }
             return undefined;
           },
@@ -376,12 +355,10 @@ export function createWeeklyTaskDraft({
   }
 
   function suspend(): void {
-    const active = [...attempts.values()];
-    attempts.clear();
     for (const request of intents.values()) {
       if (request.phase === 'waiting' || request.phase === 'changed') request.phase = 'cold';
     }
-    for (const controller of active) controller.abort();
+    attempts.suspend();
   }
 
   async function overviewChanged(): Promise<void> {
@@ -392,7 +369,7 @@ export function createWeeklyTaskDraft({
       const availability = planAvailability(request.intent, currentPlan(taskId));
       if (availability === 'changed') {
         request.phase = 'changed';
-        onStatus({ taskId, state: 'changed' });
+        attempts.publish(taskId, { state: 'changed' });
       } else if (availability === 'ready') {
         resumed.push(run(taskId, { kind: 'resume' }));
       }

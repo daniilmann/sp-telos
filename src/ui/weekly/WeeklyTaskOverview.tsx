@@ -1,5 +1,5 @@
 import { saveMessage } from '../../app/save-status';
-import { canPlan, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
+import { canPlan, offersPlan, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
 import type { OverviewWeek, WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
@@ -32,23 +32,6 @@ function weeklyStatusMessage(status: WeeklyDraftStatus): string {
       return saveMessage(status);
     default:
       return saveMessage({ state: status.state });
-  }
-}
-
-function offersPlan(status: WeeklyDraftStatus | undefined, hasDraft: boolean): boolean {
-  switch (status?.state) {
-    case undefined:
-      return !hasDraft;
-    case 'waiting':
-    case 'changed':
-    case 'rejected':
-    case 'saved':
-    case 'superseded':
-      return true;
-    case 'unknown':
-      return !status.checking && !status.draftError && !status.retryOnly;
-    default:
-      return false;
   }
 }
 
