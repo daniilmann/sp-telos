@@ -143,6 +143,32 @@ function openProposal(proposal: Proposal | undefined): proposal is Proposal {
   return proposal !== undefined && (!proposal.decision || proposal.decision.status === 'deferred');
 }
 
+// For preflight sizing only. Every valid decision UUID has the same encoded length.
+const PREFLIGHT_DECISION_VER = '00000000-0000-4000-8000-000000000000';
+
+function buildDecisionWrite(
+  proposal: Proposal,
+  resolution: AssistantDecision,
+  ver: string,
+  at: number,
+): JournalWrite | undefined {
+  const { offered, decision } = proposal;
+  const key = DECISION_PREFIX + (decision?.ver ?? offered.proposalId);
+  const record: AssistantDecisionRecord = {
+    kind: 'decision',
+    v: MODEL_VERSION,
+    ver,
+    at,
+    proposalId: offered.proposalId,
+    lineId: offered.lineId,
+    offeredVer: offered.ver,
+    ...(decision && { previousDecisionVer: decision.ver }),
+    ...resolution,
+  };
+  const value = canonicalJson(record);
+  return decodeAssistantKrRecord(key, value).ok ? { key, value } : undefined;
+}
+
 export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
   const pending = new Map<string, { preview?: Preview }>();
   const isCurrent = (scope: AssistantKrScope) => sameScope(scope, ports.getVerifiedScope());
@@ -189,30 +215,35 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
     return journal && readProposal(journal, scope.lineId, proposalId);
   }
 
+  async function loadApproval(scope: AssistantKrScope, proposalId: string, approvedValue: string) {
+    if (typeof approvedValue !== 'string' || !approvedValue.trim()) return undefined;
+    const proposal = await loadProposal(scope, proposalId);
+    if (!openProposal(proposal)) return undefined;
+    const snapshot = await readKr(scope, proposal.offered.krRef);
+    if (!snapshot) return undefined;
+    const write = buildDecisionWrite(
+      proposal,
+      { status: 'approved', approvedValue },
+      PREFLIGHT_DECISION_VER,
+      ports.now(),
+    );
+    return write ? { proposal, snapshot } : undefined;
+  }
+
   async function storeDecision(
     scope: AssistantKrScope,
     proposal: Proposal,
     resolution: AssistantDecision,
   ) {
     const { offered, decision } = proposal;
-    const key = DECISION_PREFIX + (decision?.ver ?? offered.proposalId);
-    const record: AssistantDecisionRecord = {
-      kind: 'decision',
-      v: MODEL_VERSION,
-      ver: ports.newId(),
-      at: ports.now(),
-      proposalId: offered.proposalId,
-      lineId: offered.lineId,
-      offeredVer: offered.ver,
-      ...(decision && { previousDecisionVer: decision.ver }),
-      ...resolution,
-    };
-    const value = canonicalJson(record);
-    if (record.ver === offered.proposalId || record.ver === decision?.ver) return false;
-    if (!decodeAssistantKrRecord(key, value).ok) return false;
-    const stored = await appendAndRead(scope, { key, value });
+    const ver = ports.newId();
+    const at = ports.now();
+    if (ver === offered.proposalId || ver === decision?.ver) return false;
+    const write = buildDecisionWrite(proposal, resolution, ver, at);
+    if (!write) return false;
+    const stored = await appendAndRead(scope, write);
     return (
-      stored?.[key] === value &&
+      stored?.[write.key] === write.value &&
       stored[OFFERED_PREFIX + offered.proposalId] === proposal.offeredBytes
     );
   }
@@ -267,6 +298,17 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
       });
     },
 
+    async canPrepareApproval(
+      scope: AssistantKrScope,
+      proposalId: string,
+      approvedValue: string,
+    ): Promise<boolean> {
+      const approval = await inScope(scope, (active) =>
+        loadApproval(active, proposalId, approvedValue),
+      );
+      return approval !== undefined;
+    },
+
     prepareApproval(
       scope: AssistantKrScope,
       proposalId: string,
@@ -277,16 +319,12 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
         const request: { preview?: Preview } = {};
         pending.set(proposalId, request);
         try {
-          if (typeof approvedValue !== 'string' || !approvedValue.trim()) return undefined;
-          if (recordByteLength(approvedValue) > MAX_RECORD_BYTES) return undefined;
-          const proposal = await loadProposal(active, proposalId);
-          if (!openProposal(proposal)) return undefined;
-          const snapshot = await readKr(active, proposal.offered.krRef);
-          if (!snapshot || pending.get(proposalId) !== request) return undefined;
+          const approval = await loadApproval(active, proposalId, approvedValue);
+          if (!approval || pending.get(proposalId) !== request) return undefined;
 
           const token = ports.newId();
           if (!isUuid(token) || !isCurrent(active)) return undefined;
-          request.preview = { token, scope: active, proposal, snapshot, approvedValue };
+          request.preview = { token, scope: active, ...approval, approvedValue };
           return token;
         } finally {
           if (!request.preview && pending.get(proposalId) === request) pending.delete(proposalId);
