@@ -11,7 +11,8 @@ type TaskReader = Pick<typeof PluginAPI, 'getTasks' | 'getArchivedTasks'>;
 // The pinned API package predates this method. Tokens and write capabilities stay at the host.
 interface WeeklyTaskOverview {
   readonly version: number;
-  readonly week: OverviewWeek;
+  readonly week: Omit<OverviewWeek, 'timeStatus'>;
+  readonly timeStatus: OverviewWeek['timeStatus'];
   readonly completeness: Readonly<Record<'active' | 'young' | 'old', boolean>>;
   readonly rows: readonly {
     readonly taskId: string;
@@ -24,6 +25,7 @@ interface WeeklyTaskOverview {
     readonly lastReturn: {
       readonly assignmentId: string;
       readonly endDate: string;
+      readonly certainty: 'confirmed' | 'provisional';
       readonly reason?: string;
     } | null;
     readonly lastAdjustment: { readonly transitionId: string; readonly reason: string } | null;
@@ -66,7 +68,7 @@ function adaptOverview(overview: WeeklyTaskOverview): WeeklyOverviewRead {
   const { active, young, old } = overview.completeness;
   return {
     kind: 'weekly',
-    week: overview.week,
+    week: { ...overview.week, timeStatus: overview.timeStatus },
     active: {
       complete: active,
       tasks: overview.rows.filter(({ source }) => source === 'active').map(weeklyTask),

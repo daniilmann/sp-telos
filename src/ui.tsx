@@ -31,6 +31,7 @@ const refreshHooks = [
   'dataChanged',
   'persistedDataChanged',
 ] satisfies `${RefreshHook}`[];
+const boundaryRetryMs = 5_000;
 
 function isRefreshHook(hook: string): hook is RefreshHook {
   return refreshHooks.some((name) => name === hook);
@@ -131,10 +132,13 @@ function View() {
       publish(view) {
         setWeekly(view);
         const endUtc = view.week?.endUtc;
-        if (endUtc === boundary) return;
+        if (endUtc === boundary && boundaryTimer !== undefined) return;
         clearTimeout(boundaryTimer);
+        boundaryTimer = undefined;
         boundary = endUtc;
-        if (endUtc !== undefined) boundaryTimer = setTimeout(refresh, Math.max(0, endUtc - now()));
+        if (endUtc === undefined) return;
+        const delay = endUtc - now();
+        boundaryTimer = setTimeout(refreshBoundary, delay > 0 ? delay : boundaryRetryMs);
       },
     });
     showEditors();
@@ -217,6 +221,10 @@ function View() {
     }
     function refreshVisible() {
       if (document.visibilityState === 'visible') refresh();
+    }
+    function refreshBoundary() {
+      boundaryTimer = undefined;
+      refreshVisible();
     }
     async function openCard(key: string, draftKey?: string) {
       const requested = ++selection;

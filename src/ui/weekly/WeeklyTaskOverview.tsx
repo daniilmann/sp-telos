@@ -21,6 +21,11 @@ function Week({ week }: { readonly week: OverviewWeek }) {
     <p>
       Неделя с <time dateTime={start.toISOString()}>{date.format(start)}</time> · Граница{' '}
       <time dateTime={week.endDate}>{week.endDate}</time> ({week.zone})
+      {(week.timeStatus === 'localEstimate' || week.timeStatus === 'crossesWeekBoundary') && (
+        <span class="text-muted" role="status">
+          {' · Предварительная граница'}
+        </span>
+      )}
     </p>
   );
 }
@@ -92,6 +97,11 @@ function TaskRow({ row, openTask, openSource }: TaskActions & { readonly row: Ro
         {lastReturn && (
           <p>
             Возврат: <time dateTime={lastReturn.endDate}>{lastReturn.endDate}</time>
+            {lastReturn.certainty === 'provisional' && (
+              <span class="text-muted" role="status">
+                {' (предварительно)'}
+              </span>
+            )}
             {lastReturn.reason && <> · {lastReturn.reason}</>}
           </p>
         )}

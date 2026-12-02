@@ -16,6 +16,7 @@ type Priority = (typeof priorities)[PriorityName];
 interface ReturnFact {
   readonly assignmentId: string;
   readonly endDate: string;
+  readonly certainty?: 'confirmed' | 'provisional';
   readonly reason?: string;
 }
 
@@ -42,6 +43,7 @@ export interface OverviewWeek {
   readonly endUtc: number;
   readonly endDate: string;
   readonly zone: string;
+  readonly timeStatus: 'confirmed' | 'localEstimate' | 'crossesWeekBoundary';
 }
 
 interface WeeklyTaskSet {
