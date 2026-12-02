@@ -2,6 +2,7 @@ import { createProtectedKrRefresh, type KrProjectionReader } from '../app/protec
 import {
   incompleteKrProjection,
   readKrProjection,
+  type KrProjectionObservation,
   type KrProjectionPorts,
 } from '../core/assistant-kr-projection';
 
@@ -14,6 +15,18 @@ export interface ProtectedKrReadPort extends KrReadSource {
   revision(): string | null;
   // Update revision and invalidate synchronously in the receiving context.
   onRevisionChange(invalidate: () => void): () => void;
+}
+
+export interface VerifiedKrEvidencePort extends Pick<
+  ProtectedKrReadPort,
+  'revision' | 'onRevisionChange' | 'readRegistry'
+> {
+  observe(): Promise<
+    | (Pick<KrProjectionObservation, 'registryRevision' | 'line' | 'current'> &
+        Required<Pick<KrProjectionObservation, 'readback'>> & { readonly observationId: string })
+    | undefined
+  >;
+  checkObservation(observationId: string): Promise<boolean>;
 }
 
 export interface ProtectedKrRead {
@@ -125,6 +138,49 @@ export async function readLiveProtectedKr(
         }
       },
     };
+  } catch {
+    return incompleteProtectedKr;
+  }
+}
+
+export async function readVerifiedProtectedKr(
+  host: VerifiedKrEvidencePort,
+  lineId: string,
+): Promise<ProtectedKrRead> {
+  try {
+    let invalidated = false;
+    const unsubscribe = host.onRevisionChange(() => {
+      invalidated = true;
+    });
+    try {
+      const revision = host.revision();
+      if (!revision) return incompleteProtectedKr;
+      const isCurrent = () => !invalidated && host.revision() === revision;
+      let observationId: string | undefined;
+      const read = await readProtectedKr(
+        {
+          readRegistry: () => host.readRegistry(),
+          async observe() {
+            const observation = await host.observe();
+            if (!observation?.observationId || !isCurrent()) return undefined;
+            const { observationId: id, registryRevision, line, current, readback } = observation;
+            observationId = id;
+            return { registryRevision, line, current, readback, isCurrent };
+          },
+        },
+        lineId,
+      );
+      if (
+        observationId === undefined ||
+        read() === incompleteKrProjection ||
+        !(await host.checkObservation(observationId)) ||
+        !isCurrent()
+      )
+        return incompleteProtectedKr;
+      return { revision, read };
+    } finally {
+      unsubscribe();
+    }
   } catch {
     return incompleteProtectedKr;
   }

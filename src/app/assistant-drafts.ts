@@ -1,11 +1,14 @@
 import { isObject, isRecordKeyOfKind, MAX_RECORD_BYTES, recordByteLength } from '../core/records';
 import {
   connectAssistantKr,
+  connectAssistantKrReadDocument,
   incompleteAssistantKrHistory,
   type AssistantKrDocumentRequest,
   type AssistantKrDocumentResponse,
   type AssistantKrHostPort,
+  type AssistantKrReadDocumentPort,
 } from '../platform/assistant-kr-document';
+import type { VerifiedKrEvidencePort } from '../platform/assistant-kr-read';
 import { createDraftStore, type DraftStore } from '../platform/draft-store';
 import type { AssistantKrScope } from './assistant-kr-proposals';
 
@@ -230,8 +233,15 @@ function connectDraftDocument(port: AssistantDraftDocumentPort) {
 }
 
 if (typeof window !== 'undefined') {
-  const { telosAssistantDrafts } = window as Window & {
-    readonly telosAssistantDrafts?: AssistantDraftDocumentPort;
-  };
-  if (telosAssistantDrafts) connectDraftDocument(telosAssistantDrafts);
+  const { plannerAssistantKrReadDocument, plannerAssistantKrEvidence, telosAssistantDrafts } =
+    window as Window & {
+      readonly plannerAssistantKrReadDocument?: AssistantKrReadDocumentPort;
+      readonly plannerAssistantKrEvidence?: VerifiedKrEvidencePort;
+      readonly telosAssistantDrafts?: AssistantDraftDocumentPort;
+    };
+  if (plannerAssistantKrReadDocument)
+    connectAssistantKrReadDocument(plannerAssistantKrReadDocument, {
+      protection: plannerAssistantKrEvidence,
+    });
+  else if (telosAssistantDrafts) connectDraftDocument(telosAssistantDrafts);
 }

@@ -1,4 +1,4 @@
-import type { KrProjection } from '../../core/assistant-kr-projection';
+import type { AssistantKrDisplay } from '../../core/assistant-kr-display';
 import { krHistoryStatus } from '../../ui/goals/KrHistory';
 import { createRef } from 'preact';
 import {
@@ -212,7 +212,7 @@ export function QuarterReview({
 
 export function createQuarterView(
   route: QuarterRoute,
-  protection: KrProjection | undefined,
+  protection: AssistantKrDisplay | undefined,
   hookFailure: string,
   update: (select: (route: QuarterRoute) => QuarterRoute) => void,
   actions: {

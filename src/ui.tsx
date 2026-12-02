@@ -1,12 +1,15 @@
 // Entry of ui.js (iframe).
 import { createQuarterView } from './ui/reviews/QuarterReview';
-import type { KrProjectionReader } from './app/protected-kr-refresh';
-import { connectKrProtection } from './platform/assistant-kr-read';
+import type { AssistantKrDisplay } from './core/assistant-kr-display';
+import {
+  watchAssistantKrDisplay,
+  type AssistantKrDisplayHost,
+} from './platform/assistant-kr-display';
 import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
 import { flushSync } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
-import { requestAssistant, type AssistantHost } from './app/assistant-entry';
+import { requestAssistant } from './app/assistant-entry';
 import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
@@ -69,7 +72,7 @@ function View() {
     draftKeys: readonly string[];
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
-  const [readProtection, setReadProtection] = useState<KrProjectionReader>();
+  const [protection, setProtection] = useState<AssistantKrDisplay>();
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
@@ -100,15 +103,8 @@ function View() {
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
     const host = createHostFacade();
-    const assistantHost: typeof PluginAPI & AssistantHost = PluginAPI;
-    const protectedReads = connectKrProtection(
-      window.telosProtectedKr,
-      typeof assistantHost.openAssistant === 'function',
-      (read) => {
-        setReadProtection(() => read);
-      },
-      flushSync,
-    );
+    const assistantHost: typeof PluginAPI & AssistantKrDisplayHost = PluginAPI;
+    const closeProtection = watchAssistantKrDisplay(assistantHost, setProtection, flushSync);
     const facade: EditorFacade = {
       ...host,
       apply: (plan, onIncomplete) =>
@@ -121,7 +117,6 @@ function View() {
       observeRaw?: (outcome: QuarterReadOutcome) => void,
     ): Promise<ReadSnapshot> {
       const stamp = ++readNumber;
-      protectedReads.refresh();
       const raw = host.read(keys);
       if (observeRaw) {
         void raw.then(
@@ -362,7 +357,6 @@ function View() {
     });
     void load(true);
     const draftWatch = setInterval(() => {
-      protectedReads.check();
       void editor.checkDraft();
       void measurements.checkDraft();
     }, 500);
@@ -371,12 +365,11 @@ function View() {
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
-      protectedReads.close();
+      closeProtection();
     };
   }, []);
 
   if (!model || !actions) return <p role="status">{message}</p>;
-  const protection = readProtection?.();
   const { editor, view, measurements } = model;
   const quarterView = view.key
     ? undefined

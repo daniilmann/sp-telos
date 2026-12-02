@@ -1,4 +1,4 @@
-import type { KrProjection } from '../../core/assistant-kr-projection';
+import type { AssistantKrDisplay } from '../../core/assistant-kr-display';
 import { KrHistory, krHistoryStatus } from './KrHistory';
 import { unconfirmed, unconfirmedMessage, type KrValueEditor } from '../../app/kr-values';
 
@@ -10,7 +10,7 @@ export function KrValues({
 }: {
   readonly editor: KrValueEditor;
   readonly view: ReturnType<KrValueEditor['view']>;
-  readonly protection: KrProjection | undefined;
+  readonly protection: AssistantKrDisplay | undefined;
   readonly openAssistant: ((krRef: string) => void) | undefined;
 }) {
   const blocked = Boolean(view.readOnlyReason || view.wipe || view.conflict);

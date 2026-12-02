@@ -1,4 +1,4 @@
-import type { KrProjection } from '../core/assistant-kr-projection';
+import type { AssistantKrDisplay } from '../core/assistant-kr-display';
 import { linkedKind } from '../app/linked-editor-intent';
 import type { GoalEditor } from '../app/goal-editor';
 import type { KrValueEditor, listKrValueDrafts } from '../app/kr-values';
@@ -19,7 +19,7 @@ interface AppProps {
   readonly view: ReturnType<GoalEditor['view']>;
   readonly measurements: KrValueEditor;
   readonly measurementView: ReturnType<KrValueEditor['view']>;
-  readonly protection: KrProjection | undefined;
+  readonly protection: AssistantKrDisplay | undefined;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly openAssistant: ((krRef?: string) => void) | undefined;

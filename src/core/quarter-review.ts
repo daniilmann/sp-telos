@@ -1,4 +1,4 @@
-import type { KrProjection } from './assistant-kr-projection';
+import type { AssistantKrDisplayProjection } from './assistant-kr-display';
 import type { Kr, Objective } from './goals';
 import { compareKrFacts, readFact, type DisplayMeasurement, type KrFact } from './kr-measurements';
 import type { PlanState } from './plan';
@@ -47,7 +47,7 @@ function append<Row>(groups: Map<string, Row[]>, key: string, row: Row) {
   else groups.set(key, [row]);
 }
 
-function indexRecords(entries: PlanState['entries'], protection?: KrProjection) {
+function indexRecords(entries: PlanState['entries'], protection?: AssistantKrDisplayProjection) {
   const goals = new Map<string, string>();
   const objectives = new Map<string, Objective>();
   const keyResults = new Map<string, Kr>();
@@ -83,12 +83,12 @@ export function projectQuarterReview(
 export function projectQuarterReview(
   entries: PlanState['entries'],
   selected: string | null,
-  protection: KrProjection | undefined,
+  protection: AssistantKrDisplayProjection | undefined,
 ): QuarterGroups;
 export function projectQuarterReview(
   entries: PlanState['entries'],
   selected: string | null,
-  protection?: KrProjection,
+  protection?: AssistantKrDisplayProjection,
 ): QuarterGroups {
   const { goals, objectives, keyResults, facts, deleted } = indexRecords(entries, protection);
   const missingParents = new Set<string>();

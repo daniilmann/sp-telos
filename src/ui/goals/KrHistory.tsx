@@ -1,6 +1,6 @@
-import type { KrHistoryStatus, KrProjection } from '../../core/assistant-kr-projection';
+import type { AssistantKrDisplay, AssistantKrDisplayRow } from '../../core/assistant-kr-display';
 
-export const krHistoryStatus: Record<KrHistoryStatus, string> = {
+export const krHistoryStatus: Record<AssistantKrDisplayRow['status'], string> = {
   offered: 'Предложено',
   deferred: 'Отложено',
   rejected: 'Отклонено',
@@ -17,7 +17,7 @@ export function KrHistory({
   live,
 }: {
   readonly krKey: string;
-  readonly projection: KrProjection | undefined;
+  readonly projection: AssistantKrDisplay | undefined;
   readonly live: boolean;
 }) {
   if (!projection || !live) return null;

@@ -1,4 +1,4 @@
-import type { KrProjection } from '../core/assistant-kr-projection';
+import type { AssistantKrDisplayProjection } from '../core/assistant-kr-display';
 import {
   projectQuarterReview,
   quarterLabel,
@@ -87,7 +87,7 @@ function settleQuarterSelection(
 export function projectQuarterSnapshot(
   state: QuarterReadState,
   selected: string | null,
-  protection?: KrProjection,
+  protection?: AssistantKrDisplayProjection,
 ): QuarterViewModel {
   const selectedLabel = selected === null ? null : quarterLabel(selected);
   const snapshot = state.kind === 'loading' ? undefined : state.snapshot;

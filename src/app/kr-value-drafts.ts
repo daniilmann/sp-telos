@@ -1,4 +1,4 @@
-import type { KrProjection } from '../core/assistant-kr-projection';
+import type { AssistantKrDisplayProjection } from '../core/assistant-kr-display';
 import { compareKrFacts, readFact, type DisplayMeasurement } from '../core/kr-measurements';
 import { isPlan, type Plan, type PlanState } from '../core/plan';
 import * as records from '../core/records';
@@ -47,7 +47,7 @@ export async function listKrValueDrafts(drafts: DraftStore, keys: readonly strin
 export function readMeasurements(
   krKey: string,
   entries?: PlanState['entries'],
-  protection?: KrProjection,
+  protection?: AssistantKrDisplayProjection,
 ) {
   const facts: DisplayMeasurement[] = Object.entries(entries ?? {}).flatMap(([key, raw]) => {
     if (!key.startsWith(records.KR_VALUE_PREFIX)) return [];
