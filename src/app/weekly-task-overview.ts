@@ -423,7 +423,7 @@ export function createWeeklyTaskOverview({
       observed = refreshedDrafts;
       show({
         ...withWeeklyDrafts(hostView, candidates, observed),
-        ...(failed && { draftError }),
+        ...(failed && { draftError, draftsPending: true }),
       });
     },
     close(): void {

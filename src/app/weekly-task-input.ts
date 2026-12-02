@@ -71,6 +71,7 @@ export function createWeeklyReasonInputs(
   drafts: WeeklyDraftStore,
   write: ReturnType<typeof createWeeklyDraftWrites>,
   publish: (taskId: string, input: WeeklyReasonInput | undefined) => void,
+  onCommit: (taskId: string, previous: Draft | undefined, next: Draft) => void,
   onWrite: (taskId: string, saved: boolean, stillEditing: boolean) => void,
 ) {
   const forms = new Map<string, Form>();
@@ -109,7 +110,10 @@ export function createWeeklyReasonInputs(
         !failed &&
         sameRecord(value, form.stored) &&
         (await drafts.claimWeekly(key, replacement, value));
-      if (saved) form.stored = replacement;
+      if (saved) {
+        form.stored = replacement;
+        onCommit(taskId, value, replacement);
+      }
       onWrite(taskId, saved, forms.get(taskId)?.input === input);
     });
   }
@@ -131,7 +135,6 @@ export function createWeeklyReasonInputs(
   }
 
   function removed(taskId: string, draft: Draft) {
-    rebase(taskId, draft);
     const previous = weeklyReasonFromDraft(draft);
     if (!previous) return;
     const form = forms.get(taskId);

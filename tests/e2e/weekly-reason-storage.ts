@@ -92,3 +92,35 @@ export async function readReason(page: Page, taskId: string): Promise<unknown> {
     }
   }, `weekly:${taskId}`);
 }
+
+export async function abortNextReasonRead(page: Page, taskId: string) {
+  await page.evaluate((key) => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (this: IDBObjectStore, requested) {
+      const request = get.call(this, requested);
+      if (requested === key && this.transaction.mode === 'readonly') {
+        IDBObjectStore.prototype.get = get;
+        queueMicrotask(() => {
+          this.transaction.abort();
+        });
+      }
+      return request;
+    };
+  }, `weekly:${taskId}`);
+}
+
+export async function abortNextIntentRetirement(page: Page, taskId: string) {
+  await page.evaluate((key) => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: unknown, requested) {
+      const request = put.call(this, value, requested);
+      if (requested === key) {
+        IDBObjectStore.prototype.put = put;
+        queueMicrotask(() => {
+          this.transaction.abort();
+        });
+      }
+      return request;
+    };
+  }, `weekly:${taskId}`);
+}

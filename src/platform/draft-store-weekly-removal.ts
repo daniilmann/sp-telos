@@ -13,12 +13,15 @@ export type WeeklyDraftProbe = ((
   failed: () => undefined,
 ) => undefined) & { queuedRemoval: () => Promise<WeeklyRemovalOutcome> | undefined };
 
+type WeeklyDraftRemovalProbe = WeeklyDraftProbe & {
+  onCommit: (committed: () => void) => void;
+};
+
 export type WeeklyRemoval = (ownsKey: () => boolean) => Promise<void>;
 
-export interface WeeklyDraftReplacement {
+interface WeeklyDraftReplacement {
   readonly value: Draft;
   readonly signal: AbortSignal;
-  readonly committed: () => void;
 }
 
 export type PrepareWeeklyRemoval = (
@@ -27,7 +30,7 @@ export type PrepareWeeklyRemoval = (
   isCurrent: () => boolean,
   signal: AbortSignal,
   replacement?: WeeklyDraftReplacement,
-) => Promise<WeeklyDraftProbe>;
+) => Promise<WeeklyDraftRemovalProbe>;
 
 interface ProbeOptions {
   readonly signal: AbortSignal;
@@ -43,10 +46,14 @@ export function createWeeklyDraftProbe(
   storeName: string,
   key: string,
   { signal, current, isFree, matches, enqueue, replacement }: ProbeOptions,
-): WeeklyDraftProbe {
+): WeeklyDraftRemovalProbe {
   let removal: Promise<WeeklyRemovalOutcome> | undefined;
+  let onCommit: (() => void) | undefined;
   return Object.assign(inspect, {
     queuedRemoval: () => removal,
+    onCommit(committed: () => void) {
+      onCommit = committed;
+    },
   });
 
   function inspect(...[guard, inspected, failed]: Parameters<WeeklyDraftProbe>): undefined {
@@ -82,7 +89,7 @@ export function createWeeklyDraftProbe(
           unsubscribeProof();
           replacement?.signal.removeEventListener('abort', cancelReplacement);
           const completed = event?.type === 'complete';
-          if (completed && queued) replacement?.committed();
+          if (completed && queued) onCommit?.();
           settleRemoval?.(completed ? 'removed' : 'failed');
           if (completed || stopping === 'skipped') resolve();
           else reject(transaction.error ?? new Error('Weekly draft transaction aborted'));

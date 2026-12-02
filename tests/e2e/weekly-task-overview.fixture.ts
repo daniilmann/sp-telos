@@ -44,7 +44,7 @@ declare global {
       saveReads: AcceptedRef['ref'][];
       setRowVisible(visible: boolean): void;
       reviseRow(token: string, reason: string): void;
-      finishSave(): void;
+      finishSave(confirmed?: boolean): void;
     };
   }
 }
@@ -110,10 +110,14 @@ export async function openOverview(
       const opened: string[] = [];
       const saveReads: AcceptedRef['ref'][] = [];
       const ref = { opId: 'host-op', resultId: 'host-result' };
-      let finishSave!: () => void;
+      let finishSave!: (confirmed?: boolean) => void;
       const saveState = new Promise<WeeklyTaskSaveState>((resolve) => {
-        finishSave = () => {
-          resolve({ state: 'superseded', sync: 'ok' });
+        finishSave = (confirmed = false) => {
+          resolve(
+            confirmed
+              ? { state: 'saved', sync: 'ok', resultId: ref.resultId, savedAt: Date.now() }
+              : { state: 'superseded', sync: 'ok' },
+          );
         };
       });
       window.weeklyActionHost = {
@@ -138,8 +142,36 @@ export async function openOverview(
           saveReads.push(acceptedRef);
           return saveState;
         },
-        applyWeeklyTaskSave() {
-          return Promise.resolve({ state: 'unknown', reason: 'proof' });
+        async applyWeeklyTaskSave(candidate, attempt) {
+          const guard = new AbortController();
+          if ((await saveState) !== candidate || !attempt.isCurrent())
+            return { state: 'unknown', reason: 'proof' };
+          const probe = await attempt.prepare(guard.signal);
+          if (!probe) return { state: 'unknown', reason: 'inactive' };
+          return new Promise((resolve) => {
+            probe(
+              guard.signal,
+              (draft) => {
+                if (
+                  draft.kind === 'absent' ||
+                  (draft.kind === 'matched' && draft.enqueueDelete())
+                ) {
+                  attempt.applySaved(candidate);
+                  resolve({
+                    state: 'saved',
+                    draft: draft.kind === 'absent' ? 'absent' : 'deleteQueued',
+                  });
+                } else resolve({ state: 'unknown', reason: 'draftChanged' });
+                guard.abort();
+                return undefined;
+              },
+              () => {
+                resolve({ state: 'unknown', reason: 'storage' });
+                guard.abort();
+                return undefined;
+              },
+            );
+          });
         },
       };
       Object.assign(window, {

@@ -62,10 +62,13 @@ export function offersWeeklyAction(status: Status | undefined, hasDraft: boolean
 export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) => void) {
   const active = new Map<string, ActiveAttempt>();
   const failedRemovals = new Map<string, Status | undefined>();
+  const saved = new Set<string>();
 
   function publish(taskId: string, status: Status): void {
     const attempt = active.get(taskId);
     if (attempt) attempt.status = status;
+    if (status.state === 'saved') saved.add(taskId);
+    else saved.delete(taskId);
     const removalFailed = failedRemovals.has(taskId);
     if (removalFailed) failedRemovals.set(taskId, status);
     onStatus({
@@ -123,11 +126,20 @@ export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) 
     const suspended = [...active.values()];
     active.clear();
     failedRemovals.clear();
+    saved.clear();
     for (const attempt of suspended) {
       attempt.next?.finish();
       attempt.controller.abort();
     }
   }
 
-  return { publish, run, suspend, removalWarning };
+  return {
+    publish,
+    run,
+    suspend,
+    removalWarning,
+    inputChanged(taskId: string) {
+      if (saved.has(taskId)) publish(taskId, { state: 'settled' });
+    },
+  };
 }

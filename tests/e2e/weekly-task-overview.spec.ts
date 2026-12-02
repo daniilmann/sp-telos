@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { WeeklyState } from '../../src/platform/weekly-task-api';
 import {
+  abortNextIntentRetirement,
+  abortNextReasonRead,
   readReason,
   reason as storedReason,
   seedReason,
@@ -252,4 +254,79 @@ test('cold local reason is shown by task ID and follows the returning row', asyn
   await expect(overview.getByRole('textbox', { name: /причин/iu })).toHaveValue(storedReason);
   await expect(local).toHaveCount(0);
   expect(await page.evaluate(() => window.weeklyActionHost.sent)).toEqual([]);
+});
+
+test('cold reason form waits through a temporary draft read failure', async ({ page }) => {
+  const overview = await openOverview(
+    page,
+    'confirmed',
+    'fresh',
+    { state: 'backlog', token: storedToken },
+    async (browser) => {
+      await seedReason(browser, taskId);
+      await abortNextReasonRead(browser, taskId);
+    },
+  );
+  const cancel = overview.getByRole('button', { name: 'Отменить задачу', exact: true });
+  const form = overview.getByRole('textbox', { name: /причин/iu });
+  await expect(overview.getByText('Не удалось прочитать локальные черновики.')).toBeVisible();
+  await expect(overview.getByRole('button', { name: 'В план на эту неделю' })).toBeEnabled();
+  await overview.getByRole('button', { name: taskTitle }).click();
+  await expect.poll(() => page.evaluate(() => window.weeklyActionHost.opened)).toEqual([taskId]);
+  await expect.soft(cancel).toHaveCount(0, { timeout: 500 });
+  await expect(form).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Обновить', exact: true }).first().click();
+  await expect(form).toHaveValue(storedReason);
+  await form.fill('Причина после сбоя чтения');
+  await expect
+    .poll(() => readReason(page, taskId))
+    .toMatchObject({
+      fields: {
+        input: { id: 'existing', expectedToken: storedToken, reason: 'Причина после сбоя чтения' },
+      },
+    });
+});
+
+test('aborted intent retirement shows an actionable retry for the same command', async ({
+  page,
+}) => {
+  const { row, sent } = await openActiveRow(page, 'planned');
+  await row.getByRole('button', { name: 'Отменить задачу', exact: true }).click();
+  const field = row.getByRole('textbox', { name: /причин/iu });
+  await field.fill('Первоначальная причина');
+  await row.getByRole('button', { name: 'Отменить задачу', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.weeklyActionHost.saveReads)).toHaveLength(1);
+  const original = await sent();
+  await field.fill('Уточнённая причина');
+  await expect
+    .poll(() => readReason(page, taskId))
+    .toMatchObject({
+      fields: {
+        intent: original[0]?.request.intent,
+        input: { reason: 'Уточнённая причина' },
+      },
+    });
+  const before = await readReason(page, taskId);
+  await abortNextIntentRetirement(page, taskId);
+  await page.evaluate(() => {
+    window.weeklyActionHost.finishSave(true);
+  });
+
+  const warning = row.getByText('Не удалось удалить локальный черновик.');
+  const retry = row.getByRole('button', { name: 'Повторить', exact: true });
+  await expect(warning).toBeVisible({ timeout: 2_000 });
+  await expect(retry).toBeEnabled();
+  expect(await readReason(page, taskId)).toEqual(before);
+  await retry.click();
+  await expect
+    .poll(() => readReason(page, taskId))
+    .toMatchObject({
+      fields: { input: { reason: 'Уточнённая причина' } },
+    });
+  expect(await readReason(page, taskId)).not.toHaveProperty('fields.intent');
+  await expect(field).toHaveValue('Уточнённая причина');
+  await expect(warning).toHaveCount(0);
+  await expect(row.getByText(/^Сохранено/u)).toHaveCount(0);
+  expect(await sent()).toEqual(original);
 });

@@ -1,5 +1,10 @@
 import { canonicalJson } from '../core/records';
-import type { Draft, WeeklyDraftStore, WeeklyRemovalOutcome } from '../platform/draft-store';
+import {
+  matchesExactDraft,
+  type Draft,
+  type WeeklyDraftStore,
+  type WeeklyRemovalOutcome,
+} from '../platform/draft-store';
 import { newId, now } from '../platform/facade';
 import type {
   AcceptedRef,
@@ -56,6 +61,7 @@ interface Dependencies extends WeeklyDraftSaveMethod {
 interface DraftIntent {
   readonly intent: WeeklyManualIntent;
   readonly draft: Draft;
+  editedDraft?: Draft;
   phase: 'waiting' | 'changed' | 'sent' | 'cold' | 'coldUnknown' | 'rejected' | 'settled';
   ref?: AcceptedRef['ref'];
 }
@@ -150,9 +156,16 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
   const inputs = createWeeklyReasonInputs(
     drafts,
     writeDraft,
-    onInput,
+    (taskId, input) => {
+      if (input) attempts.inputChanged(taskId);
+      onInput(taskId, input);
+    },
+    (taskId, previous, next) => {
+      const request = intents.get(taskId);
+      if (request && matchesExactDraft(previous, request.editedDraft ?? request.draft))
+        request.editedDraft = next;
+    },
     (taskId, saved, stillEditing) => {
-      if (saved) attempts.removalWarning(taskId, false);
       if (!closed && stillEditing) onInputWrite(taskId, saved);
     },
   );
@@ -202,6 +215,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       await poll(request.ref, {
         ...attempt,
         draft: request.draft,
+        editedDraft: () => request.editedDraft,
         ownsInput: () => ownsInput(taskId, request),
         settled: () => {
           request.phase = 'settled';
@@ -209,11 +223,10 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
         rebaseInput: (before, after) => {
           inputs.rebase(taskId, before, after);
         },
-        retired: () => onRemoval?.(taskId, 'retired'),
-        removalOutcome(outcome) {
+        removalOutcome(outcome, retainsInput) {
           attempts.removalWarning(taskId, outcome === 'failed');
-          if (outcome === 'removed') inputs.removed(taskId, request.draft);
-          onRemoval?.(taskId, outcome);
+          if (outcome === 'removed' && !retainsInput) inputs.removed(taskId, request.draft);
+          onRemoval?.(taskId, outcome === 'removed' && retainsInput ? 'retired' : outcome);
         },
       });
     } catch {
