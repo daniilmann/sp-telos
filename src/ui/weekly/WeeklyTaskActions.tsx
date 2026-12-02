@@ -128,16 +128,16 @@ export function WeeklyTaskActions({
 }) {
   const { status } = weeklyStatuses.get(row.id) ?? {};
   const state = status?.state;
-  const removalFailed = status?.removalFailed;
   const actionRow = actionsAvailable && !row.stale ? row.actionRow : undefined;
   const hasIntent = row.draft?.fields.intent !== undefined;
   const mayStart = offersWeeklyAction(status, hasIntent);
   const retry =
     retryWeekly &&
-    (removalFailed ||
-      state === 'retry' ||
-      (status?.state === 'unknown' && !status.checking) ||
-      (!state && hasIntent));
+    (status?.removalFailed
+      ? status.removalRetryAvailable
+      : state === 'retry' ||
+        (status?.state === 'unknown' && !status.checking) ||
+        (!state && hasIntent));
   const plan = planWeekly && !row.stale && canAct(row.actionRow, 'plan') && mayStart;
   const input = weeklyCommands?.inputs.has(row.id)
     ? weeklyCommands.inputs.get(row.id)

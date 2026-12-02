@@ -11,6 +11,7 @@ type Status =
 export type WeeklyDraftStatus = {
   readonly taskId: string;
   readonly removalFailed?: true;
+  readonly removalRetryAvailable?: true;
 } & Status;
 
 export interface Attempt {
@@ -57,7 +58,14 @@ export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) 
     if (attempt) attempt.status = status;
     const removalFailed = failedRemovals.has(taskId);
     if (removalFailed) failedRemovals.set(taskId, status);
-    onStatus({ taskId, ...status, ...(removalFailed && { removalFailed: true }) });
+    onStatus({
+      taskId,
+      ...status,
+      ...(removalFailed && {
+        removalFailed: true,
+        ...(!attempt && { removalRetryAvailable: true }),
+      }),
+    });
   }
 
   function removalWarning(taskId: string, failed: boolean): void {
@@ -96,6 +104,7 @@ export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) 
         active.delete(taskId);
         // Start after the outgoing attempt has delivered its own removal outcome.
         if (attempt.next) attempt.next.finish(run(taskId, attempt.next.work));
+        else if (failedRemovals.has(taskId)) publish(taskId, attempt.status);
       }
     }
   }
@@ -103,7 +112,7 @@ export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) 
   function suspend(): void {
     const suspended = [...active.values()];
     active.clear();
-    for (const taskId of failedRemovals.keys()) failedRemovals.set(taskId, undefined);
+    failedRemovals.clear();
     for (const attempt of suspended) {
       attempt.next?.finish();
       attempt.controller.abort();
