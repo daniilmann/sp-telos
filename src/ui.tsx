@@ -24,7 +24,6 @@ import {
 } from './platform/facade';
 import { createIframeFacade, send } from './platform/iframe-messaging';
 import { App } from './ui/App';
-import type { WeeklyCommands } from './ui/weekly/WeeklyTaskActions';
 import { bindWeeklyCommands, useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
 
 type RefreshHook =
@@ -54,7 +53,7 @@ interface ViewActions {
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly planWeekly?: (taskId: string) => void;
   readonly retryWeekly?: (taskId: string) => void;
-  readonly weeklyCommands?: Omit<WeeklyCommands, 'inputs' | 'inputErrors'>;
+  readonly weeklyCommands?: ReturnType<typeof bindWeeklyCommands>;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -172,6 +171,7 @@ function View() {
         },
         sendIntent: host.apply,
         onAccepted: refresh,
+        onReturnReasonRejected: refresh,
         onRemoval: refresh,
         ...weeklyEvents,
       });

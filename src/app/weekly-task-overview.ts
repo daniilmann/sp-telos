@@ -13,7 +13,7 @@ import type {
 } from '../platform/weekly-task-api';
 import { editorRecordAt, recordAt } from './commands';
 import { readWeeklyOverviewDrafts, type OverviewDrafts } from './weekly-overview-draft-reads';
-import { weeklyReasonFromDraft } from './weekly-task-input';
+import { parkedReturnReasons, weeklyReasonFromDraft } from './weekly-task-input';
 
 type TaskIdentity = Readonly<Pick<Task, 'id'> & Partial<Pick<Task, 'title'>>>;
 const weeklyStates = [
@@ -141,7 +141,12 @@ export function weeklyOverviewTarget(
     !current.stale &&
     (shownToken === undefined || current.actionRow.lifecycleToken === shownToken)
   )
-    return { row: current.actionRow, week: view.week, draft: current.draft };
+    return {
+      row: current.actionRow,
+      week: view.week,
+      draft: current.draft,
+      ...(current.lastReturn && { lastReturn: current.lastReturn }),
+    };
 }
 
 interface OverviewDependencies {
@@ -305,8 +310,13 @@ function withWeeklyDrafts(
   const detachedReasons =
     view.activeComplete && view.archiveComplete
       ? [...observed].flatMap(([taskId, draft]) => {
-          const input = visible.has(taskId) ? undefined : weeklyReasonFromDraft(draft);
-          return input ? [{ taskId, input }] : [];
+          if (visible.has(taskId)) return [];
+          const input = weeklyReasonFromDraft(draft);
+          const reasons = parkedReturnReasons(draft);
+          return (input ? [input, ...reasons] : reasons).map((reason) => ({
+            taskId,
+            input: reason,
+          }));
         })
       : [];
   return { ...view, groups, ...(detachedReasons.length > 0 && { detachedReasons }) };

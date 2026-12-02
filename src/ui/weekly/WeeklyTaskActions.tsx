@@ -4,15 +4,20 @@ import {
   isManualIntent,
   isReasonAction,
   isWeeklyPriority,
-  weeklyReasonError,
   type WeeklyDirectAction,
   type WeeklyPriority,
   type WeeklyReasonAction,
 } from '../../app/weekly-task-command';
 import { offersWeeklyAction, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
-import { weeklyReasonFromDraft, type WeeklyReasonInput } from '../../app/weekly-task-input';
+import {
+  weeklyReasonFromDraft,
+  type ReturnReasonInput,
+  type WeeklyReasonInput,
+} from '../../app/weekly-task-input';
 import type { WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
 import { WeeklyArchiveRestore, type WeeklyArchiveRestoreCommands } from './WeeklyArchiveRestore';
+
+import { ReasonForm, ReturnReason } from './WeeklyReasonForm';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 type Action = WeeklyDirectAction | WeeklyReasonAction;
@@ -20,7 +25,9 @@ type Action = WeeklyDirectAction | WeeklyReasonAction;
 export interface WeeklyCommands extends WeeklyArchiveRestoreCommands {
   readonly inputs: ReadonlyMap<string, WeeklyReasonInput | undefined>;
   readonly inputErrors: ReadonlySet<string>;
+  readonly parkedReasons: ReadonlyMap<string, readonly ReturnReasonInput[]>;
   select(taskId: string, kind: Action, token: string): void;
+  selectReturnReason(taskId: string, assignmentId: string, token: string): void;
   edit(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Row['draft']): void;
   apply(taskId: string, input: WeeklyReasonInput, token: string, draft?: Row['draft']): void;
   setPriority(taskId: string, priority: WeeklyPriority, token: string, priorityToken: string): void;
@@ -39,7 +46,6 @@ const actions = [
   ['unplan', 'Снять с плана'],
   ['cancel', 'Отменить задачу'],
 ] as const satisfies readonly (readonly [Action, string])[];
-const reasonLabels = { unplan: 'Снять с плана', cancel: 'Отменить задачу' } as const;
 
 function weeklyStatusMessage(status: WeeklyDraftStatus): string | undefined {
   switch (status.state) {
@@ -58,57 +64,6 @@ function weeklyStatusMessage(status: WeeklyDraftStatus): string | undefined {
     default:
       return saveMessage({ state: status.state });
   }
-}
-
-function ReasonForm({
-  taskId,
-  input,
-  commands,
-  draft,
-  token,
-  canApply,
-}: {
-  readonly taskId: string;
-  readonly input: WeeklyReasonInput;
-  readonly commands: WeeklyCommands;
-  readonly draft: Row['draft'];
-  readonly token: string | undefined;
-  readonly canApply: boolean;
-}) {
-  const error = weeklyReasonError(input.reason);
-  const changed = token !== undefined && token !== input.expectedToken;
-  return (
-    <form
-      class="stack"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (canApply && token && !error) commands.apply(taskId, input, token, draft);
-      }}
-    >
-      <label>
-        Фактическая причина
-        <textarea
-          value={input.reason}
-          onInput={(event) => {
-            commands.edit(taskId, input, event.currentTarget.value, draft);
-          }}
-        />
-      </label>
-      {input.kind === 'cancel' && <p>Нужно ли сообщить кому-то об изменении обязательств?</p>}
-      {changed && (
-        <p role="status">
-          Состояние задачи изменилось. Проверьте текущую строку перед применением причины.
-        </p>
-      )}
-      {input.reason && error && <p role="status">{error}</p>}
-      {commands.inputErrors.has(taskId) && (
-        <p role="status">Не удалось сохранить введённую причину локально.</p>
-      )}
-      <button type="submit" disabled={!canApply || !token || Boolean(error)}>
-        {changed ? 'Применить к текущему состоянию' : reasonLabels[input.kind]}
-      </button>
-    </form>
-  );
 }
 
 function offersReasonApplication(
@@ -220,6 +175,14 @@ export function WeeklyTaskActions({
     : weeklyReasonFromDraft(row.draft);
   return (
     <>
+      <ReturnReason
+        row={row}
+        actionRow={actionRow}
+        commands={weeklyCommands}
+        input={input}
+        mayStart={mayStart}
+        draftsPending={draftsPending}
+      />
       <PriorityField
         row={row}
         actionRow={actionRow}
@@ -258,7 +221,7 @@ export function WeeklyTaskActions({
             ),
         )}
       <WeeklyArchiveRestore row={actionRow} commands={weeklyCommands} mayStart={mayStart} />
-      {weeklyCommands && input && (
+      {weeklyCommands && input && input.kind !== 'setReturnReason' && (
         <ReasonForm
           taskId={row.id}
           input={input}
@@ -281,23 +244,28 @@ export function WeeklyTaskActions({
           Повторить
         </button>
       )}
-      {status && <AttemptStatus status={status} priorityToken={actionRow?.priorityToken} />}
+      <AttemptStatus status={status} actionRow={actionRow} row={row} />
     </>
   );
 }
 
 function AttemptStatus({
   status,
-  priorityToken,
+  actionRow,
+  row,
 }: {
-  readonly status: WeeklyDraftStatus;
-  readonly priorityToken: string | undefined;
+  readonly status: WeeklyDraftStatus | undefined;
+  readonly actionRow: Row['actionRow'];
+  readonly row: Row;
 }) {
+  if (!status) return null;
+  const priorityToken = actionRow?.priorityToken;
+  const returnAssignmentId = row.lastReturn?.assignmentId;
   const { removalFailed } = status;
   const message =
     status.state === 'saved' &&
-    status.priorityToken !== undefined &&
-    status.priorityToken !== priorityToken
+    ((status.priorityToken !== undefined && status.priorityToken !== priorityToken) ||
+      (status.returnAssignmentId !== undefined && status.returnAssignmentId !== returnAssignmentId))
       ? undefined
       : weeklyStatusMessage(status);
   return (

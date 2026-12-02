@@ -5,22 +5,26 @@ import type {
   WeeklyManualIntent,
   WeeklyPriority,
   WeeklyReasonAction,
+  WeeklyReturnFact,
   WeeklyState,
   WeeklyWeek,
 } from '../platform/weekly-task-api';
 
-export type { WeeklyDirectAction, WeeklyPriority, WeeklyReasonAction };
+export type { WeeklyDirectAction, WeeklyPriority, WeeklyReasonAction, WeeklyReturnFact };
 export type WeeklyManualAction = WeeklyManualIntent['kind'];
 
 export interface WeeklyTarget {
   readonly row: WeeklyActionRow;
   readonly week: WeeklyWeek;
   readonly restoreToken?: string;
+  readonly lastReturn?: WeeklyReturnFact;
 }
 
 export type WeeklyRestoreTarget = WeeklyTarget & { readonly restoreToken: string };
 
-const sourceStates: Readonly<Record<WeeklyManualAction, readonly WeeklyState[]>> = {
+type ActiveAction = Exclude<WeeklyManualAction, 'setReturnReason'>;
+
+const sourceStates: Readonly<Record<ActiveAction, readonly WeeklyState[]>> = {
   plan: ['backlog'],
   close: ['backlog', 'planned'],
   reopen: ['closed', 'cancelled'],
@@ -31,7 +35,7 @@ const sourceStates: Readonly<Record<WeeklyManualAction, readonly WeeklyState[]>>
 
 export function canAct(
   row: WeeklyActionRow | undefined,
-  kind: WeeklyManualAction,
+  kind: ActiveAction,
 ): row is WeeklyActionRow {
   return Boolean(
     row?.source === 'active' &&
@@ -39,6 +43,18 @@ export function canAct(
     row.writeAvailability.available &&
     sourceStates[kind].includes(row.state) &&
     row.availableActions.includes(kind),
+  );
+}
+
+export function canSetReturnReason(
+  row: WeeklyActionRow | undefined,
+  fact: WeeklyReturnFact | undefined,
+): row is WeeklyActionRow {
+  return Boolean(
+    fact?.assignmentId &&
+    row?.lifecycleToken &&
+    row.writeAvailability.available &&
+    row.availableActions.includes('setReturnReason'),
   );
 }
 
@@ -109,6 +125,13 @@ export function isManualIntent(intent: unknown, taskId: string): intent is Weekl
     case 'cancel':
     case 'unplan':
       return typeof intent.reason === 'string' && !weeklyReasonError(intent.reason);
+    case 'setReturnReason':
+      return (
+        typeof intent.assignmentId === 'string' &&
+        Boolean(intent.assignmentId.trim()) &&
+        typeof intent.reason === 'string' &&
+        !weeklyReasonError(intent.reason)
+      );
     case 'setPriority':
       return (
         isWeeklyPriority(intent.priority) &&
@@ -122,8 +145,15 @@ export function isManualIntent(intent: unknown, taskId: string): intent is Weekl
 
 export function sameTarget(
   intent: WeeklyManualIntent,
-  { row, week, restoreToken }: WeeklyTarget,
+  { row, week, restoreToken, lastReturn }: WeeklyTarget,
 ): boolean {
+  if (intent.kind === 'setReturnReason') {
+    return (
+      row.taskId === intent.taskId &&
+      row.lifecycleToken === intent.expectedToken &&
+      lastReturn?.assignmentId === intent.assignmentId
+    );
+  }
   const intentRestoreToken = intent.kind === 'reopen' ? intent.restoreToken : undefined;
   return (
     row.taskId === intent.taskId &&
@@ -145,8 +175,10 @@ export function commandAvailability(intent: WeeklyManualIntent, target: WeeklyTa
   )
     return 'waiting';
   if (!sameTarget(intent, target)) return 'changed';
-  const available = target.restoreToken
-    ? canRestoreArchive(target.row)
-    : canAct(target.row, intent.kind);
+  const { row, lastReturn, restoreToken } = target;
+  if (intent.kind === 'setReturnReason') {
+    return canSetReturnReason(row, lastReturn) ? 'ready' : 'waiting';
+  }
+  const available = restoreToken ? canRestoreArchive(row) : canAct(row, intent.kind);
   return available ? 'ready' : 'waiting';
 }

@@ -15,7 +15,12 @@ type Status =
         | 'rejected'
         | 'settled';
     }
-  | { readonly state: 'saved'; readonly savedAt: number; readonly priorityToken?: string };
+  | {
+      readonly state: 'saved';
+      readonly savedAt: number;
+      readonly priorityToken?: string;
+      readonly returnAssignmentId?: string;
+    };
 
 export type WeeklyDraftStatus = {
   readonly taskId: string;

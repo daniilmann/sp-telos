@@ -1,4 +1,5 @@
 import type { OverviewWeek, WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
+import type { WeeklyReasonInput } from '../../app/weekly-task-input';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 
@@ -20,6 +21,14 @@ const groups = [
   ['closed', 'Закрыты'],
   ['cancelled', 'Отменены'],
 ] as const;
+
+const detachedReasonLabels = { cancel: 'Причина отмены', unplan: 'Причина снятия с плана' };
+
+function detachedReasonLabel(input: WeeklyReasonInput): string {
+  return input.kind === 'setReturnReason'
+    ? `Причина возврата за ${input.endDate}`
+    : detachedReasonLabels[input.kind];
+}
 
 function Week({ week }: { readonly week: OverviewWeek }) {
   const date = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeZone: week.zone });
@@ -66,7 +75,7 @@ function TaskLinks({ links }: { readonly links: NonNullable<Row['links']> }) {
 }
 
 function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { readonly row: Row }) {
-  const { id, title, archived, deadline, deadlineAt, lastReturn, cancellation } = row;
+  const { id, title, archived, deadline, deadlineAt, cancellation } = row;
   return (
     <li class="list-item">
       <div class="stack">
@@ -98,17 +107,6 @@ function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { reado
         {(deadline !== undefined || deadlineAt !== undefined) && (
           <p>
             Срок: <Deadline {...{ day: deadline, at: deadlineAt }} />
-          </p>
-        )}
-        {lastReturn && (
-          <p>
-            Возврат: <time dateTime={lastReturn.endDate}>{lastReturn.endDate}</time>
-            {lastReturn.certainty === 'provisional' && (
-              <span class="text-muted" role="status">
-                {' (предварительно)'}
-              </span>
-            )}
-            {lastReturn.reason && <> · {lastReturn.reason}</>}
           </p>
         )}
         {cancellation && <p>Причина отмены: {cancellation.reason}</p>}
@@ -187,9 +185,9 @@ export function WeeklyTaskOverview({
           <h3 id="weekly-local-drafts">Локальные недельные черновики</h3>
           <ul class="list">
             {view.detachedReasons.map(({ taskId, input }) => (
-              <li key={taskId} class="list-item stack">
+              <li key={`${taskId}:${input.id}`} class="list-item stack">
                 <strong>{taskId}</strong>
-                <div>{input.kind === 'cancel' ? 'Причина отмены' : 'Причина снятия с плана'}</div>
+                <div>{detachedReasonLabel(input)}</div>
                 <p style={{ whiteSpace: 'pre-wrap' }}>{input.reason}</p>
               </li>
             ))}

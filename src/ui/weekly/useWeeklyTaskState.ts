@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { createWeeklyTaskDraft, WeeklyDraftStatus } from '../../app/weekly-task-draft';
-import type { WeeklyReasonInput } from '../../app/weekly-task-input';
+import type { ReturnReasonInput, WeeklyReasonInput } from '../../app/weekly-task-input';
 import type { weeklyOverviewTarget } from '../../app/weekly-task-overview';
 import type { WeeklyArchiveRestoreCommands } from './WeeklyArchiveRestore';
 import type { WeeklyCommands } from './WeeklyTaskActions';
@@ -10,12 +10,16 @@ export function bindWeeklyCommands(
   currentTarget: (taskId: string, token: string) => ReturnType<typeof weeklyOverviewTarget>,
   isEditorOpen: () => boolean,
   archive: WeeklyArchiveRestoreCommands,
-): Omit<WeeklyCommands, 'inputs' | 'inputErrors'> {
+): Omit<WeeklyCommands, 'inputs' | 'inputErrors' | 'parkedReasons'> {
   return {
     ...archive,
     select(taskId, kind, token) {
       const target = currentTarget(taskId, token);
       if (target) void draft.select(target, kind, target.draft);
+    },
+    selectReturnReason(taskId, assignmentId, token) {
+      const target = currentTarget(taskId, token);
+      if (target) draft.selectReturnReason(target, assignmentId, target.draft);
     },
     edit(taskId, input, reason, stored) {
       if (!isEditorOpen()) void draft.editReason(taskId, input, reason, stored);
@@ -39,13 +43,21 @@ export function useWeeklyTaskState() {
     new Map(),
   );
   const [inputErrors, setInputErrors] = useState<ReadonlySet<string>>(new Set());
+  const [parkedReasons, setParkedReasons] = useState<
+    ReadonlyMap<string, readonly ReturnReasonInput[]>
+  >(new Map());
   const events = useMemo(
     () => ({
       onStatus(status: WeeklyDraftStatus) {
         setStatuses((previous) => new Map(previous).set(status.taskId, { status }));
       },
-      onInput(taskId: string, input: WeeklyReasonInput | undefined) {
+      onInput(
+        taskId: string,
+        input: WeeklyReasonInput | undefined,
+        parked: readonly ReturnReasonInput[],
+      ) {
         setInputs((previous) => new Map(previous).set(taskId, input));
+        setParkedReasons((previous) => new Map(previous).set(taskId, parked));
       },
       onInputWrite(taskId: string, saved: boolean) {
         setInputErrors((previous) => {
@@ -61,5 +73,5 @@ export function useWeeklyTaskState() {
     }),
     [],
   );
-  return { statuses, forms: { inputs, inputErrors }, events };
+  return { statuses, forms: { inputs, inputErrors, parkedReasons }, events };
 }

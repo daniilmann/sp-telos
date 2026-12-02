@@ -12,18 +12,27 @@ import type {
   WeeklyTaskSaveState,
 } from '../platform/weekly-task-api';
 import type { Attempt } from './weekly-draft-attempts';
-import { type createWeeklyDraftWrites, weeklyDraftKey } from './weekly-task-input';
+import {
+  type createWeeklyDraftWrites,
+  weeklyDraftKey,
+  weeklyReasonFromDraft,
+} from './weekly-task-input';
 
 export const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
 type SaveAttempt = Attempt & {
   readonly draft: Draft;
   readonly readPriorityToken?: () => Promise<string | undefined>;
+  readonly returnAssignmentId?: string;
   readonly editedDraft: () => Draft | undefined;
   readonly ownsInput: () => boolean;
   readonly settled: () => void;
   readonly rebaseInput: (before: Draft, after?: Draft) => void;
-  readonly removalOutcome: (outcome: WeeklyRemovalOutcome, retainsInput: boolean) => void;
+  readonly removalOutcome: (
+    outcome: WeeklyRemovalOutcome,
+    retainsInput: boolean,
+    retainsDraft: boolean,
+  ) => void;
 };
 
 interface Dependencies extends WeeklyDraftSaveMethod {
@@ -32,9 +41,10 @@ interface Dependencies extends WeeklyDraftSaveMethod {
   readonly writeDraft: ReturnType<typeof createWeeklyDraftWrites>;
 }
 
-interface RetainedInput {
+interface RetainedDraft {
   readonly before: Draft;
   readonly after: Draft;
+  readonly keepsInput: boolean;
 }
 
 export function createWeeklyTaskSave({
@@ -54,24 +64,37 @@ export function createWeeklyTaskSave({
     return next;
   }
 
-  function retainedInput(attempt: SaveAttempt): Promise<RetainedInput | undefined> {
+  function retainedDraft(
+    attempt: SaveAttempt,
+    superseded = false,
+  ): Promise<RetainedDraft | undefined> {
     const { taskId, draft } = attempt;
     return writeDraft(taskId, () => {
       // The removal transaction compares this snapshot with the full record on disk.
       const before = attempt.editedDraft() ?? draft;
-      if (before.fields.input === undefined) return Promise.resolve(undefined);
+      const input =
+        before.fields.input ??
+        (superseded && attempt.returnAssignmentId ? weeklyReasonFromDraft(draft) : undefined);
+      if (input === undefined && before.fields.parkedReturnReasons === undefined)
+        return Promise.resolve(undefined);
       const fields = { ...before.fields };
       delete fields.intent;
       delete fields.inputId;
       delete fields.inputRevision;
-      return Promise.resolve({ before, after: { ...before, fields } });
+      delete fields.inputEndDate;
+      if (input !== undefined) fields.input = input;
+      return Promise.resolve({
+        before,
+        after: { ...before, fields },
+        keepsInput: input !== undefined,
+      });
     });
   }
 
   async function prepareRemoval(
     attempt: SaveAttempt,
     guard: AbortSignal,
-    retention?: RetainedInput,
+    retention?: RetainedDraft,
   ) {
     const before = retention?.before ?? attempt.draft;
     const after = retention?.after;
@@ -88,9 +111,19 @@ export function createWeeklyTaskSave({
 
   async function applyCandidate(candidate: WeeklySaveCandidate, attempt: SaveAttempt) {
     const { draft, signal, isCurrent, status, ownsInput, settled, removalOutcome } = attempt;
-    const application: { applied: boolean; probe?: WeeklyDraftProbe; retain: boolean } = {
+    const application: {
+      applied: boolean;
+      probe?: WeeklyDraftProbe;
+      retention?: RetainedDraft;
+    } = {
       applied: false,
-      retain: draft.fields.input !== undefined,
+    };
+    const reportRemoval = (outcome: WeeklyRemovalOutcome) => {
+      removalOutcome(
+        outcome,
+        application.retention?.keepsInput ?? false,
+        Boolean(application.retention),
+      );
     };
     try {
       // Take the revision before the host rechecks the exact candidate against the live task.
@@ -104,9 +137,9 @@ export function createWeeklyTaskSave({
         async prepare(guard) {
           const active = () => isCurrent() && !guard.aborted && !application.applied;
           if (!active()) return null;
-          const retention = await retainedInput(attempt);
+          const retention = await retainedDraft(attempt);
           if (!active()) return null;
-          if (retention) application.retain = true;
+          if (retention) application.retention = retention;
           application.probe = await prepareRemoval(attempt, guard, retention);
           return application.probe;
         },
@@ -115,12 +148,18 @@ export function createWeeklyTaskSave({
             application.applied = true;
             settled();
             status(
-              application.retain || !ownsInput() || (attempt.readPriorityToken && !priorityToken)
+              draft.fields.input !== undefined ||
+                application.retention?.keepsInput ||
+                !ownsInput() ||
+                (attempt.readPriorityToken && !priorityToken)
                 ? { state: 'settled' }
                 : {
                     state: 'saved',
                     savedAt: confirmed.savedAt,
                     ...(priorityToken && { priorityToken }),
+                    ...(attempt.returnAssignmentId && {
+                      returnAssignmentId: attempt.returnAssignmentId,
+                    }),
                   },
             );
           }
@@ -132,7 +171,7 @@ export function createWeeklyTaskSave({
         const draftError = result.state === 'unknown' && result.reason === 'storage';
         status({ ...retryOnly, ...(draftError && { draftError }) });
       } else if (isCurrent() && result.state === 'saved' && result.draft === 'absent') {
-        removalOutcome('removed', application.retain);
+        reportRemoval('removed');
       }
     } catch {
       if (!application.applied) status(retryOnly);
@@ -140,7 +179,7 @@ export function createWeeklyTaskSave({
     const removal = application.probe?.queuedRemoval();
     return {
       removal: removal?.then((outcome) => {
-        if (isCurrent()) removalOutcome(outcome, application.retain);
+        if (isCurrent()) reportRemoval(outcome);
       }),
     };
   }
@@ -151,7 +190,7 @@ export function createWeeklyTaskSave({
     settled();
     status({ state: 'superseded' });
     try {
-      const retention = await retainedInput(attempt);
+      const retention = await retainedDraft(attempt, true);
       if (!retention || !isCurrent()) return;
       const probe = await prepareRemoval(attempt, signal, retention);
       if (!isCurrent()) return;
@@ -177,7 +216,7 @@ export function createWeeklyTaskSave({
         );
       });
       const outcome = await probe.queuedRemoval();
-      if (outcome && isCurrent()) attempt.removalOutcome(outcome, true);
+      if (outcome && isCurrent()) attempt.removalOutcome(outcome, retention.keepsInput, true);
     } catch {
       // The command is terminal even if local cleanup cannot be queued.
     }

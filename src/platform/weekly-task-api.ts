@@ -30,6 +30,11 @@ export type WeeklyReasonIntent = WeeklyCommandBase & {
   readonly kind: WeeklyReasonAction;
   readonly reason: string;
 };
+type WeeklyReturnReasonIntent = WeeklyCommandBase & {
+  readonly kind: 'setReturnReason';
+  readonly assignmentId: string;
+  readonly reason: string;
+};
 type WeeklyPriorityIntent = WeeklyCommandBase & {
   readonly kind: 'setPriority';
   readonly priority: WeeklyPriority;
@@ -42,18 +47,11 @@ type WeeklyRestoreIntent = WeeklyCommandBase & {
 export type WeeklyManualIntent =
   | WeeklyPlanIntent
   | WeeklyReasonIntent
+  | WeeklyReturnReasonIntent
   | WeeklyPriorityIntent
   | (WeeklyCommandBase & { readonly kind: 'close' })
   | (WeeklyCommandBase & { readonly kind: 'reopen'; readonly restoreToken?: never })
   | WeeklyRestoreIntent;
-
-type WeeklyCommand =
-  | WeeklyManualIntent
-  | (WeeklyCommandBase & {
-      readonly kind: 'setReturnReason';
-      readonly assignmentId: string;
-      readonly reason: string;
-    });
 
 export interface WeeklyOverviewQuery {
   readonly restoreTaskId: string;
@@ -87,7 +85,7 @@ export type WeeklyRestorePreviewResult =
   | { readonly ok: true; readonly value: WeeklyRestorePreview }
   | { readonly ok: false; readonly error: string };
 
-export interface WeeklyIntentRequest<Intent extends WeeklyCommand = WeeklyCommand> {
+export interface WeeklyIntentRequest<Intent extends WeeklyManualIntent = WeeklyManualIntent> {
   readonly mode: 'submit' | 'reconcile';
   readonly intent: Intent;
 }
@@ -125,7 +123,7 @@ export interface WeeklyActionRow {
   readonly lifecycleToken: string;
   readonly priorityToken?: string;
   readonly writeAvailability: WeeklyWriteAvailability;
-  readonly availableActions: readonly WeeklyCommand['kind'][];
+  readonly availableActions: readonly WeeklyManualIntent['kind'][];
 }
 
 export type WeeklyTaskSaveState = Readonly<{ sync: 'ok' | 'error' | 'offline' }> &
