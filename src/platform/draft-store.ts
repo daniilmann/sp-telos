@@ -61,6 +61,7 @@ export interface DraftStore {
 
 export interface WeeklyDraftStore extends DraftStore {
   claimWeekly(key: string, draft: Draft, replace?: Draft): Promise<boolean>;
+  waitForWeeklyRemoval(key: string): Promise<void> | undefined;
   prepareWeeklyRemoval(
     key: string,
     expected: Draft,
@@ -78,6 +79,7 @@ interface Pending {
   readonly weekly: WeeklyRemoval | undefined;
   failed: boolean;
   running: boolean;
+  completion?: Promise<void>;
 }
 
 type Condition = (Guard<'removed'> | Guard<'updated'>) & {
@@ -246,7 +248,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
   function enqueue(key: string, value: Value, condition?: Condition, weekly?: WeeklyRemoval): void {
     const previous = pending.get(key);
     if (previous?.condition && !previous.running) previous.condition.outcome.state = 'skipped';
-    const intent = {
+    const intent: Pending = {
       value,
       condition,
       weekly,
@@ -254,7 +256,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       running: previous?.running ?? false,
     };
     pending.set(key, intent);
-    if (!intent.running) void persist(key, intent);
+    if (!intent.running) intent.completion = persist(key, intent);
   }
 
   function flush(): Promise<FlushResult> {
@@ -378,6 +380,10 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     },
     claim: (key, draft) => claim(key, draft, false),
     claimWeekly: (key, draft, replace) => claim(key, draft, true, replace),
+    waitForWeeklyRemoval(key) {
+      const current = pending.get(key);
+      return current?.weekly ? current.completion : undefined;
+    },
     markObserved(key, expected, ver, stillCurrent) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       if (pending.has(key)) return undefined;

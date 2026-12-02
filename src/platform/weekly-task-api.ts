@@ -24,13 +24,23 @@ export type WeeklyPlanIntent = WeeklyCommandBase & {
   readonly week: WeeklyWeek;
 };
 
-type WeeklyCommand =
+export type WeeklyReasonAction = 'unplan' | 'cancel';
+export type WeeklyDirectAction = 'close' | 'reopen';
+export type WeeklyReasonIntent = WeeklyCommandBase & {
+  readonly kind: WeeklyReasonAction;
+  readonly reason: string;
+};
+export type WeeklyManualIntent =
   | WeeklyPlanIntent
+  | WeeklyReasonIntent
+  | (WeeklyCommandBase & { readonly kind: 'close' })
+  | (WeeklyCommandBase & { readonly kind: 'reopen'; readonly restoreToken?: never });
+
+type WeeklyCommand =
+  | WeeklyManualIntent
   | (WeeklyCommandBase &
       (
-        | { readonly kind: 'unplan' | 'cancel'; readonly reason: string }
-        | { readonly kind: 'close' }
-        | { readonly kind: 'reopen'; readonly restoreToken?: string }
+        | { readonly kind: 'reopen'; readonly restoreToken: string }
         | {
             readonly kind: 'setReturnReason';
             readonly assignmentId: string;

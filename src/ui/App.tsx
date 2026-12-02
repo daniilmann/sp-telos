@@ -47,6 +47,7 @@ export function App({
   weeklyStatuses,
   planWeekly,
   retryWeekly,
+  weeklyCommands,
   refresh,
   openTask,
   openSource,
@@ -207,6 +208,7 @@ export function App({
           <WeeklyTaskOverview
             view={weekly}
             {...{ openTask, openSource, weeklyStatuses, planWeekly, retryWeekly }}
+            {...(weeklyCommands && { weeklyCommands })}
           />
           <LinkLists {...{ links, open, openSource, discard }} />
         </div>

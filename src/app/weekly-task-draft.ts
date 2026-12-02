@@ -1,10 +1,5 @@
-import { canonicalJson, isObject } from '../core/records';
-import type {
-  Draft,
-  WeeklyDraftProbe,
-  WeeklyDraftStore,
-  WeeklyRemovalOutcome,
-} from '../platform/draft-store';
+import { canonicalJson } from '../core/records';
+import type { Draft, WeeklyDraftStore, WeeklyRemovalOutcome } from '../platform/draft-store';
 import { newId, now } from '../platform/facade';
 import type {
   AcceptedRef,
@@ -12,8 +7,7 @@ import type {
   WeeklyDraftSaveMethod,
   WeeklyIntentReply,
   WeeklyIntentRequest,
-  WeeklyPlanIntent,
-  WeeklySaveCandidate,
+  WeeklyManualIntent,
   WeeklyTaskSaveState,
   WeeklyWeek,
 } from '../platform/weekly-task-api';
@@ -22,110 +16,100 @@ import {
   type Attempt,
   type WeeklyDraftStatus,
 } from './weekly-draft-attempts';
+import {
+  canAct,
+  commandAvailability,
+  exactWeek,
+  isManualIntent,
+  isReasonAction,
+  sameTarget,
+  weeklyReasonError,
+  type WeeklyDirectAction,
+  type WeeklyReasonAction,
+  type WeeklyTarget,
+} from './weekly-task-command';
+import {
+  createWeeklyDraftWrites,
+  createWeeklyReasonInputs,
+  sameWeeklyInput,
+  weeklyDraftKey,
+  weeklyReasonFromDraft,
+  type WeeklyReasonInput,
+} from './weekly-task-input';
+import { createWeeklyTaskSave, retryOnly } from './weekly-task-save';
 
-export { offersPlan, type WeeklyDraftStatus } from './weekly-draft-attempts';
-
-const retryOnly = { state: 'unknown', retryOnly: true } as const;
-
-interface PlanTarget {
-  readonly row: WeeklyActionRow;
-  readonly week: WeeklyWeek;
-}
+export { offersWeeklyAction, type WeeklyDraftStatus } from './weekly-draft-attempts';
+export { weeklyDraftKey } from './weekly-task-input';
 
 interface Dependencies extends WeeklyDraftSaveMethod {
   readonly drafts: WeeklyDraftStore;
-  readonly sendIntent: (
-    request: WeeklyIntentRequest<WeeklyPlanIntent>,
-  ) => Promise<WeeklyIntentReply>;
+  sendIntent(request: WeeklyIntentRequest<WeeklyManualIntent>): Promise<WeeklyIntentReply>;
   readonly readSaveState: (ref: AcceptedRef['ref']) => Promise<WeeklyTaskSaveState>;
   readonly onStatus: (status: WeeklyDraftStatus) => void;
   readonly onAccepted?: () => void;
   readonly onRemoval?: (taskId: string, outcome: WeeklyRemovalOutcome) => void;
-  readonly currentPlan?: (taskId: string) => PlanTarget | undefined;
+  readonly currentPlan?: (taskId: string) => WeeklyTarget | undefined;
+  readonly onInput?: (taskId: string, input: WeeklyReasonInput | undefined) => void;
+  readonly onInputWrite?: (taskId: string, saved: boolean) => void;
 }
 
 interface DraftIntent {
-  readonly intent: WeeklyPlanIntent;
+  readonly intent: WeeklyManualIntent;
   readonly draft: Draft;
   phase: 'waiting' | 'changed' | 'sent' | 'cold' | 'coldUnknown' | 'rejected' | 'settled';
   ref?: AcceptedRef['ref'];
 }
 
-type Action =
-  | { readonly kind: 'plan'; readonly target: PlanTarget }
-  | { readonly kind: 'resume' | 'retry' };
+type NewCommand = { readonly kind: 'new'; readonly target: WeeklyTarget } & (
+  | { readonly command: 'plan' | WeeklyDirectAction; readonly input?: never }
+  | { readonly command: WeeklyReasonAction; readonly input: WeeklyReasonInput }
+);
+type Action = NewCommand | { readonly kind: 'resume' | 'retry' };
 
-function exactWeek({ startUtc, endUtc, endDate, zone }: WeeklyWeek): WeeklyWeek {
-  return { startUtc, endUtc, endDate, zone };
-}
-
-export function canPlan(row: WeeklyActionRow | undefined): row is WeeklyActionRow {
-  return Boolean(
-    row?.source === 'active' &&
-    row.state === 'backlog' &&
-    row.lifecycleToken &&
-    row.writeAvailability.available &&
-    row.availableActions.includes('plan'),
-  );
-}
-
-function isWeek(week: unknown): week is WeeklyWeek {
-  return (
-    isObject(week) &&
-    typeof week.startUtc === 'number' &&
-    Number.isFinite(week.startUtc) &&
-    typeof week.endUtc === 'number' &&
-    Number.isFinite(week.endUtc) &&
-    week.endUtc > week.startUtc &&
-    typeof week.endDate === 'string' &&
-    typeof week.zone === 'string'
-  );
-}
-
-function isPlanIntent(intent: unknown, taskId: string): intent is WeeklyPlanIntent {
-  return (
-    isObject(intent) &&
-    intent.version === 1 &&
-    intent.kind === 'plan' &&
-    intent.taskId === taskId &&
-    typeof intent.requestId === 'string' &&
-    intent.requestId.length > 0 &&
-    typeof intent.expectedToken === 'string' &&
-    isWeek(intent.week)
-  );
-}
-
-function sameTarget(intent: WeeklyPlanIntent, { row, week }: PlanTarget): boolean {
-  return (
-    row.taskId === intent.taskId &&
-    row.source === 'active' &&
-    row.state === 'backlog' &&
-    row.lifecycleToken === intent.expectedToken &&
-    canonicalJson(exactWeek(week)) === canonicalJson(intent.week)
-  );
-}
-
-function planAvailability(intent: WeeklyPlanIntent, target: PlanTarget | undefined) {
-  if (!target) return 'waiting';
-  const availability = target.row.writeAvailability;
-  if (
-    !availability.available &&
-    (availability.reason === 'uncertainTime' || availability.reason === 'incompleteSnapshot')
-  )
-    return 'waiting';
-  if (!sameTarget(intent, target)) return 'changed';
-  return canPlan(target.row) ? 'ready' : 'waiting';
-}
-
-function canReplace(request: DraftIntent, target: PlanTarget): boolean {
+function canReplace(request: DraftIntent, { target, command, input }: NewCommand): boolean {
   const { phase, intent } = request;
   return (
     phase === 'changed' ||
     phase === 'coldUnknown' ||
     phase === 'rejected' ||
     phase === 'settled' ||
-    (phase === 'waiting' && !sameTarget(intent, target))
+    (phase === 'sent' &&
+      input !== undefined &&
+      intent.expectedToken !== target.row.lifecycleToken) ||
+    (phase === 'waiting' &&
+      (intent.kind !== command ||
+        !sameTarget(intent, target) ||
+        (input !== undefined && !sameWeeklyInput(input, weeklyReasonFromDraft(request.draft)))))
   );
+}
+
+function newIntent(taskId: string, action: NewCommand): WeeklyManualIntent {
+  const base = {
+    version: 1,
+    taskId,
+    requestId: newId(),
+    expectedToken: action.target.row.lifecycleToken,
+  } as const;
+  if (action.command === 'plan')
+    return { ...base, kind: 'plan', week: exactWeek(action.target.week) };
+  if (action.input) return { ...base, kind: action.input.kind, reason: action.input.reason };
+  return { ...base, kind: action.command };
+}
+
+function draftForAction(taskId: string, action: NewCommand, value: Draft | undefined) {
+  const storedInput = weeklyReasonFromDraft(value);
+  const shown = action.input;
+  if (value && value.fields.intent === undefined && !storedInput) return;
+  const intent = newIntent(taskId, action);
+  return {
+    fields: {
+      intent,
+      ...(shown && { inputId: shown.id, inputRevision: shown.revision }),
+      ...(!shown && storedInput && { input: storedInput }),
+    },
+    at: now(),
+    baseVer: intent.expectedToken,
+  };
 }
 
 const rejectedCommands = new Set([
@@ -140,38 +124,49 @@ const rejectedCommands = new Set([
   'writeDisabled',
 ]);
 
-export function weeklyDraftKey(taskId: string): string {
-  return `weekly:${taskId}`;
-}
-
-export function createWeeklyTaskDraft({
-  drafts,
-  sendIntent,
-  readSaveState,
-  applyWeeklyTaskSave,
-  onStatus,
-  onAccepted,
-  onRemoval,
-  currentPlan,
-}: Dependencies) {
+export function createWeeklyTaskDraft(deps: Dependencies) {
+  const {
+    drafts,
+    readSaveState,
+    applyWeeklyTaskSave,
+    onStatus,
+    onAccepted,
+    onRemoval,
+    currentPlan,
+    onInput = () => undefined,
+    onInputWrite = () => undefined,
+  } = deps;
   const intents = new Map<string, DraftIntent>();
   const attempts = createWeeklyDraftAttempts(onStatus);
+  const writeDraft = createWeeklyDraftWrites();
+  const inputs = createWeeklyReasonInputs(
+    drafts,
+    writeDraft,
+    onInput,
+    (taskId, saved, stillEditing) => {
+      if (saved) attempts.removalWarning(taskId, false);
+      if (!closed && stillEditing) onInputWrite(taskId, saved);
+    },
+  );
+  const poll = createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSave });
   let closed = false;
 
   function run(taskId: string, action: Action): Promise<void> {
     if (closed) return Promise.resolve();
-    return attempts.run(taskId, (attempt) => execute(attempt, action), action.kind === 'plan');
+    return attempts.run(taskId, (attempt) => execute(attempt, action), action.kind === 'new');
   }
 
   async function execute(attempt: Attempt, action: Action): Promise<void> {
     const { taskId, isCurrent, status } = attempt;
     try {
-      const request = await loadIntent(attempt, action);
+      const request = await writeDraft(taskId, () => loadIntent(attempt, action));
       if (!request || !isCurrent() || request.phase === 'changed') return;
       if (request.phase === 'waiting') {
-        const selected = action.kind === 'plan' ? action.target : undefined;
+        const selected = action.kind === 'new' ? action.target : undefined;
         const current = currentPlan ? currentPlan(taskId) : selected;
-        const availability = planAvailability(request.intent, current);
+        const availability = !ownsInput(taskId, request)
+          ? 'changed'
+          : commandAvailability(request.intent, current);
         if (availability !== 'ready') {
           request.phase = availability;
           status({ state: availability });
@@ -183,7 +178,7 @@ export function createWeeklyTaskDraft({
 
       if (!request.ref) {
         if (request.phase === 'coldUnknown') request.phase = 'cold';
-        const reply = await sendIntent({ mode: 'reconcile', intent: request.intent });
+        const reply = await deps.sendIntent({ mode: 'reconcile', intent: request.intent });
         if (!isCurrent()) return;
         if (reply.state === 'unknown') {
           const cold = request.phase === 'cold';
@@ -196,13 +191,26 @@ export function createWeeklyTaskDraft({
         status({ state: 'pending' });
       }
       onAccepted?.();
-      await poll(request, request.ref, attempt);
+      await poll(request.ref, {
+        ...attempt,
+        draft: request.draft,
+        ownsInput: () => ownsInput(taskId, request),
+        settled: () => {
+          request.phase = 'settled';
+        },
+        removalOutcome(outcome) {
+          attempts.removalWarning(taskId, outcome === 'failed');
+          if (outcome === 'removed') inputs.removed(taskId, request.draft);
+          onRemoval?.(taskId, outcome);
+        },
+      });
     } catch {
       status(retryOnly);
     }
   }
 
-  async function loadIntent({ taskId, isCurrent, status }: Attempt, action: Action) {
+  async function loadIntent(attempt: Attempt, action: Action) {
+    const { taskId, isCurrent, status } = attempt;
     const key = weeklyDraftKey(taskId);
     const { failed, value } = await drafts.read(key);
     let request = intents.get(taskId);
@@ -211,36 +219,32 @@ export function createWeeklyTaskDraft({
       status({ state: 'unknown', draftError: true });
       return;
     }
-    const matches = request && value && canonicalJson(value) === canonicalJson(request.draft);
+    const stored = value?.fields.intent;
+    const matches = request && canonicalJson(stored) === canonicalJson(request.intent);
     if (action.kind === 'resume') {
       if (matches) return request;
       intents.delete(taskId);
       status(retryOnly);
       return;
     }
-    if (value) {
-      if (!matches) {
-        const { intent } = value.fields;
-        if (!isPlanIntent(intent, taskId)) {
+    if (!matches) {
+      request = undefined;
+      if (stored !== undefined) {
+        if (!value || !isManualIntent(stored, taskId)) {
           status({ state: 'unknown', draftError: true });
           return;
         }
-        // After reopening a view, a persisted intent may already have reached the host.
-        request = { intent, draft: value, phase: 'cold' };
+        // A persisted intent may already have reached the host.
+        request = { intent: stored, draft: value, phase: 'cold' };
       }
-    } else request = undefined;
+    }
 
-    if (action.kind === 'plan' && (!request || canReplace(request, action.target))) {
-      const { target } = action;
-      const intent: WeeklyPlanIntent = {
-        version: 1,
-        kind: 'plan',
-        taskId,
-        requestId: newId(),
-        expectedToken: target.row.lifecycleToken,
-        week: exactWeek(target.week),
-      };
-      const draft: Draft = { fields: { intent }, at: now(), baseVer: intent.expectedToken };
+    if (action.kind === 'new' && (!request || canReplace(request, action))) {
+      const draft = draftForAction(taskId, action, value);
+      if (!draft || (action.input && !inputs.canClaim(taskId, action.input, value))) {
+        status({ state: 'unknown', draftError: true });
+        return;
+      }
       const claimed = await drafts.claimWeekly(key, draft, value);
       if (!isCurrent()) return;
       if (!claimed) {
@@ -248,7 +252,11 @@ export function createWeeklyTaskDraft({
         return;
       }
       attempts.removalWarning(taskId, false);
-      request = { intent, draft, phase: 'waiting' };
+      if (action.input) {
+        inputs.committed(taskId, action.input, draft);
+        onInputWrite(taskId, true);
+      }
+      request = { intent: draft.fields.intent, draft, phase: 'waiting' };
     }
     if (!request || request.phase === 'rejected' || request.phase === 'changed') {
       status({ state: 'changed' });
@@ -258,10 +266,19 @@ export function createWeeklyTaskDraft({
     return request;
   }
 
+  function ownsInput(taskId: string, request: DraftIntent): boolean {
+    const input = inputs.current(taskId);
+    return (
+      request.draft.fields.inputId === undefined ||
+      !input ||
+      sameWeeklyInput(input, weeklyReasonFromDraft(request.draft))
+    );
+  }
+
   async function submit(request: DraftIntent, { status, isCurrent }: Attempt) {
     request.phase = 'sent';
     try {
-      const reply = await sendIntent({ mode: 'submit', intent: request.intent });
+      const reply = await deps.sendIntent({ mode: 'submit', intent: request.intent });
       if (reply.state === 'accepted') request.ref = reply.ref;
     } catch (error) {
       if (error instanceof Error && rejectedCommands.has(error.message)) {
@@ -271,93 +288,6 @@ export function createWeeklyTaskDraft({
       }
     }
     return isCurrent();
-  }
-
-  async function poll(
-    request: DraftIntent,
-    ref: AcceptedRef['ref'],
-    { taskId, signal, isCurrent, status }: Attempt,
-  ): Promise<void> {
-    const started = now();
-    while (isCurrent()) {
-      const reply = await readSaveState(ref);
-      if (!isCurrent()) return;
-      if (reply.state === 'saved') {
-        if (
-          reply.resultId === ref.resultId &&
-          Number.isFinite(reply.savedAt) &&
-          Math.abs(reply.savedAt) <= 8.64e15
-        )
-          await applyCandidate(reply);
-        else status(retryOnly);
-        return;
-      }
-      if (reply.state === 'superseded' || reply.state === 'unknown') {
-        if (reply.state === 'superseded') markSuperseded();
-        else status(retryOnly);
-        return;
-      }
-      if (reply.state === 'failed' || reply.sync !== 'ok' || now() - started >= 20_000) {
-        status({ state: 'retry' });
-        return;
-      }
-      await waitForPoll(signal);
-    }
-
-    function markSuperseded() {
-      if (!isCurrent()) return;
-      request.phase = 'settled';
-      status({ state: 'superseded' });
-    }
-
-    async function applyCandidate(candidate: WeeklySaveCandidate): Promise<void> {
-      const application: { applied: boolean; probe?: WeeklyDraftProbe } = { applied: false };
-      try {
-        const result = await applyWeeklyTaskSave(candidate, {
-          signal,
-          isCurrent: () => isCurrent() && !application.applied,
-          async prepare(guard) {
-            if (!isCurrent() || guard.aborted || application.applied) return null;
-            application.probe = await drafts.prepareWeeklyRemoval(
-              weeklyDraftKey(taskId),
-              request.draft,
-              isCurrent,
-              guard,
-            );
-            return application.probe;
-          },
-          applySaved(confirmed) {
-            if (isCurrent() && !application.applied && confirmed.resultId === ref.resultId) {
-              application.applied = true;
-              request.phase = 'settled';
-              status({ state: 'saved', savedAt: confirmed.savedAt });
-            }
-            return undefined;
-          },
-        });
-        if (!application.applied) {
-          if (result.state === 'superseded') markSuperseded();
-          else {
-            const draftError = result.state === 'unknown' && result.reason === 'storage';
-            status({ ...retryOnly, ...(draftError && { draftError }) });
-          }
-        } else if (isCurrent() && result.state === 'saved' && result.draft === 'absent') {
-          attempts.removalWarning(taskId, false);
-        }
-      } catch {
-        if (!application.applied) status(retryOnly);
-      }
-
-      // The form still owns this outcome after the host has revoked its guard.
-      const removal = application.probe?.queuedRemoval();
-      if (removal) {
-        const outcome = await removal;
-        if (isCurrent()) {
-          attempts.removalWarning(taskId, outcome === 'failed');
-          onRemoval?.(taskId, outcome);
-        }
-      }
-    }
   }
 
   function suspend(): void {
@@ -372,7 +302,9 @@ export function createWeeklyTaskDraft({
     const resumed: Promise<void>[] = [];
     for (const [taskId, request] of intents) {
       if (request.phase !== 'waiting') continue;
-      const availability = planAvailability(request.intent, currentPlan(taskId));
+      const availability = !ownsInput(taskId, request)
+        ? 'changed'
+        : commandAvailability(request.intent, currentPlan(taskId));
       if (availability === 'changed') {
         request.phase = 'changed';
         attempts.publish(taskId, { state: 'changed' });
@@ -385,9 +317,24 @@ export function createWeeklyTaskDraft({
 
   return {
     plan(row: WeeklyActionRow, week: WeeklyWeek): Promise<void> {
-      return canPlan(row)
-        ? run(row.taskId, { kind: 'plan', target: { row, week } })
+      return canAct(row, 'plan')
+        ? run(row.taskId, { kind: 'new', command: 'plan', target: { row, week } })
         : Promise.resolve();
+    },
+    select(target: WeeklyTarget, kind: WeeklyDirectAction | WeeklyReasonAction, draft?: Draft) {
+      if (closed || !canAct(target.row, kind)) return;
+      if (isReasonAction(kind)) {
+        inputs.open(target.row.taskId, kind, target.row.lifecycleToken, draft);
+        return;
+      }
+      return run(target.row.taskId, { kind: 'new', command: kind, target });
+    },
+    editReason(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Draft) {
+      if (!closed) return inputs.edit(taskId, input, reason, draft);
+    },
+    applyReason(target: WeeklyTarget, input: WeeklyReasonInput) {
+      if (!canAct(target.row, input.kind) || weeklyReasonError(input.reason)) return;
+      return run(target.row.taskId, { kind: 'new', command: input.kind, target, input });
     },
     retry(taskId: string): Promise<void> {
       return run(taskId, { kind: 'retry' });
@@ -400,16 +347,4 @@ export function createWeeklyTaskDraft({
       intents.clear();
     },
   };
-}
-
-function waitForPoll(signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(finish, 1000);
-    signal.addEventListener('abort', finish, { once: true });
-    function finish() {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', finish);
-      resolve();
-    }
-  });
 }

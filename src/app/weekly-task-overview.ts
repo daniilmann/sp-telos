@@ -117,6 +117,30 @@ export interface WeeklyTaskOverviewView {
   readonly draftError?: string;
 }
 
+export function weeklyOverviewRow(view: WeeklyTaskOverviewView | undefined, taskId: string) {
+  return (
+    view &&
+    Object.values(view.groups)
+      .flat()
+      .find(({ id }) => id === taskId)
+  );
+}
+
+export function weeklyOverviewTarget(
+  view: WeeklyTaskOverviewView | undefined,
+  taskId: string,
+  shownToken?: string,
+) {
+  if (!view?.week || view.readError || view.readOnlyReason) return;
+  const current = weeklyOverviewRow(view, taskId);
+  if (
+    current?.actionRow &&
+    !current.stale &&
+    (shownToken === undefined || current.actionRow.lifecycleToken === shownToken)
+  )
+    return { row: current.actionRow, week: view.week, draft: current.draft };
+}
+
 type OverviewDrafts = Pick<DraftStore, 'list' | 'read'>;
 
 interface OverviewDependencies {

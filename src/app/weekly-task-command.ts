@@ -1,0 +1,116 @@
+import { canonicalJson, isObject, recordByteLength } from '../core/records';
+import type {
+  WeeklyActionRow,
+  WeeklyDirectAction,
+  WeeklyManualIntent,
+  WeeklyReasonAction,
+  WeeklyState,
+  WeeklyWeek,
+} from '../platform/weekly-task-api';
+
+export type { WeeklyDirectAction, WeeklyReasonAction };
+export type WeeklyManualAction = WeeklyManualIntent['kind'];
+
+export interface WeeklyTarget {
+  readonly row: WeeklyActionRow;
+  readonly week: WeeklyWeek;
+}
+
+const sourceStates: Readonly<Record<WeeklyManualAction, readonly WeeklyState[]>> = {
+  plan: ['backlog'],
+  close: ['backlog', 'planned'],
+  reopen: ['closed', 'cancelled'],
+  unplan: ['planned'],
+  cancel: ['backlog', 'planned'],
+};
+
+export function canAct(
+  row: WeeklyActionRow | undefined,
+  kind: WeeklyManualAction,
+): row is WeeklyActionRow {
+  return Boolean(
+    row?.source === 'active' &&
+    row.lifecycleToken &&
+    row.writeAvailability.available &&
+    sourceStates[kind].includes(row.state) &&
+    row.availableActions.includes(kind),
+  );
+}
+
+export function isReasonAction(kind: unknown): kind is WeeklyReasonAction {
+  return kind === 'unplan' || kind === 'cancel';
+}
+
+const maxReasonBytes = 4096;
+
+export function weeklyReasonError(reason: string): string | undefined {
+  if (!reason.trim()) return 'Укажите фактическую причину.';
+  if (recordByteLength(JSON.stringify(reason)) > maxReasonBytes) {
+    return 'Причина превышает 4096 байт в JSON.';
+  }
+}
+
+export function exactWeek({ startUtc, endUtc, endDate, zone }: WeeklyWeek): WeeklyWeek {
+  return { startUtc, endUtc, endDate, zone };
+}
+
+function isWeek(week: unknown): week is WeeklyWeek {
+  return (
+    isObject(week) &&
+    typeof week.startUtc === 'number' &&
+    Number.isFinite(week.startUtc) &&
+    typeof week.endUtc === 'number' &&
+    Number.isFinite(week.endUtc) &&
+    week.endUtc > week.startUtc &&
+    typeof week.endDate === 'string' &&
+    typeof week.zone === 'string'
+  );
+}
+
+export function isManualIntent(intent: unknown, taskId: string): intent is WeeklyManualIntent {
+  if (
+    !isObject(intent) ||
+    intent.version !== 1 ||
+    intent.taskId !== taskId ||
+    typeof intent.requestId !== 'string' ||
+    !intent.requestId ||
+    typeof intent.expectedToken !== 'string'
+  )
+    return false;
+
+  switch (intent.kind) {
+    case 'plan':
+      return isWeek(intent.week);
+    case 'close':
+      return true;
+    case 'reopen':
+      return !('restoreToken' in intent);
+    case 'cancel':
+    case 'unplan':
+      return typeof intent.reason === 'string' && !weeklyReasonError(intent.reason);
+    default:
+      return false;
+  }
+}
+
+export function sameTarget(intent: WeeklyManualIntent, { row, week }: WeeklyTarget): boolean {
+  return (
+    row.taskId === intent.taskId &&
+    row.source === 'active' &&
+    sourceStates[intent.kind].includes(row.state) &&
+    row.lifecycleToken === intent.expectedToken &&
+    (intent.kind !== 'plan' || canonicalJson(exactWeek(week)) === canonicalJson(intent.week))
+  );
+}
+
+export function commandAvailability(intent: WeeklyManualIntent, target: WeeklyTarget | undefined) {
+  if (!target) return 'waiting';
+  const availability = target.row.writeAvailability;
+  if (
+    !availability.available &&
+    (availability.reason === 'uncertainTime' || availability.reason === 'incompleteSnapshot')
+  )
+    return 'waiting';
+  if (!sameTarget(intent, target)) return 'changed';
+  return canAct(target.row, intent.kind) ? 'ready' : 'waiting';
+}

@@ -31,7 +31,7 @@ interface ActiveAttempt {
   };
 }
 
-export function offersPlan(status: Status | undefined, hasDraft: boolean): boolean {
+export function offersWeeklyAction(status: Status | undefined, hasDraft: boolean): boolean {
   switch (status?.state) {
     case undefined:
       return !hasDraft;
@@ -50,25 +50,28 @@ export function offersPlan(status: Status | undefined, hasDraft: boolean): boole
 
 export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) => void) {
   const active = new Map<string, ActiveAttempt>();
-  const failedRemovals = new Set<string>();
+  const failedRemovals = new Map<string, Status | undefined>();
 
   function publish(taskId: string, status: Status): void {
     const attempt = active.get(taskId);
     if (attempt) attempt.status = status;
-    onStatus({ taskId, ...status, ...(failedRemovals.has(taskId) && { removalFailed: true }) });
+    const removalFailed = failedRemovals.has(taskId);
+    if (removalFailed) failedRemovals.set(taskId, status);
+    onStatus({ taskId, ...status, ...(removalFailed && { removalFailed: true }) });
   }
 
   function removalWarning(taskId: string, failed: boolean): void {
-    const changed = failed ? !failedRemovals.has(taskId) : failedRemovals.delete(taskId);
-    if (failed) failedRemovals.add(taskId);
-    const attempt = active.get(taskId);
-    if (changed && attempt) publish(taskId, attempt.status);
+    if (failed === failedRemovals.has(taskId)) return;
+    const status = active.get(taskId)?.status ?? failedRemovals.get(taskId);
+    if (failed) failedRemovals.set(taskId, status);
+    else failedRemovals.delete(taskId);
+    if (status) publish(taskId, status);
   }
 
-  async function run(taskId: string, work: Work, explicitPlan = false): Promise<void> {
+  async function run(taskId: string, work: Work, explicitAction = false): Promise<void> {
     const previous = active.get(taskId);
     if (previous) {
-      if (explicitPlan && !previous.next && offersPlan(previous.status, false)) {
+      if (explicitAction && !previous.next && offersWeeklyAction(previous.status, false)) {
         await new Promise<void>((finish) => {
           previous.next = { work, finish };
         });
@@ -100,6 +103,7 @@ export function createWeeklyDraftAttempts(onStatus: (status: WeeklyDraftStatus) 
   function suspend(): void {
     const suspended = [...active.values()];
     active.clear();
+    for (const taskId of failedRemovals.keys()) failedRemovals.set(taskId, undefined);
     for (const attempt of suspended) {
       attempt.next?.finish();
       attempt.controller.abort();

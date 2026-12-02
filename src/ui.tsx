@@ -6,8 +6,13 @@ import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
-import { createWeeklyTaskDraft, type WeeklyDraftStatus } from './app/weekly-task-draft';
-import { createWeeklyTaskOverview, type WeeklyTaskOverviewView } from './app/weekly-task-overview';
+import { createWeeklyTaskDraft } from './app/weekly-task-draft';
+import {
+  createWeeklyTaskOverview,
+  weeklyOverviewRow,
+  weeklyOverviewTarget,
+  type WeeklyTaskOverviewView,
+} from './app/weekly-task-overview';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
 import {
@@ -19,6 +24,8 @@ import {
 } from './platform/facade';
 import { createIframeFacade, send } from './platform/iframe-messaging';
 import { App } from './ui/App';
+import type { WeeklyCommands } from './ui/weekly/WeeklyTaskActions';
+import { useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
 
 type RefreshHook =
   | PluginHooks.ANY_TASK_UPDATE
@@ -47,6 +54,7 @@ interface ViewActions {
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly planWeekly?: (taskId: string) => void;
   readonly retryWeekly?: (taskId: string) => void;
+  readonly weeklyCommands?: Pick<WeeklyCommands, 'select' | 'edit' | 'apply'>;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -68,9 +76,7 @@ function View() {
   }>();
   const [links, setLinks] = useState(emptyLinks);
   const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
-  const [weeklyStatuses, setWeeklyStatuses] = useState<
-    ReadonlyMap<string, { readonly status: WeeklyDraftStatus }>
-  >(new Map());
+  const { statuses: weeklyStatuses, forms, events: weeklyEvents } = useWeeklyTaskState();
   const [message, setMessage] = useState('Загрузка…');
   const [model, setModel] = useState<{
     editor: GoalEditor;
@@ -130,18 +136,8 @@ function View() {
     let latestWeekly: WeeklyTaskOverviewView | undefined;
     let editorOpen = false;
 
-    function currentPlan(taskId: string) {
-      if (
-        editorOpen ||
-        !latestWeekly?.week ||
-        latestWeekly.readError ||
-        latestWeekly.readOnlyReason
-      )
-        return;
-      for (const rows of Object.values(latestWeekly.groups)) {
-        const current = rows.find(({ id, stale }) => id === taskId && !stale);
-        if (current?.actionRow) return { row: current.actionRow, week: latestWeekly.week };
-      }
+    function currentPlan(taskId: string, shownToken?: string) {
+      if (!editorOpen) return weeklyOverviewTarget(latestWeekly, taskId, shownToken);
     }
 
     const overview = createWeeklyTaskOverview({
@@ -170,10 +166,8 @@ function View() {
         currentPlan,
         sendIntent: host.apply,
         onAccepted: refresh,
-        onStatus(status) {
-          setWeeklyStatuses((previous) => new Map(previous).set(status.taskId, { status }));
-        },
         onRemoval: refresh,
+        ...weeklyEvents,
       });
     showEditors();
 
@@ -182,7 +176,7 @@ function View() {
       const view = editor.view();
       if (weeklyDraft && !editorOpen && view.key) {
         weeklyDraft.suspend();
-        setWeeklyStatuses(new Map());
+        weeklyEvents.clearStatuses();
       }
       editorOpen = Boolean(view.key);
       setModel({ editor, view, measurements, measurementView: measurements.view() });
@@ -286,6 +280,25 @@ function View() {
         retryWeekly(taskId: string) {
           if (!editorOpen) void weeklyDraft.retry(taskId);
         },
+        weeklyCommands: {
+          select(taskId, kind, token) {
+            const target = currentPlan(taskId, token);
+            if (target) void weeklyDraft.select(target, kind, target.draft);
+          },
+          edit(taskId, input, reason) {
+            if (!editorOpen)
+              void weeklyDraft.editReason(
+                taskId,
+                input,
+                reason,
+                weeklyOverviewRow(latestWeekly, taskId)?.draft,
+              );
+          },
+          apply(taskId, input, token) {
+            const target = currentPlan(taskId, token);
+            if (target) void weeklyDraft.applyReason(target, input);
+          },
+        },
       }),
       open(key) {
         void openCard(key);
@@ -359,7 +372,7 @@ function View() {
       measurements.close();
       editor.close();
     };
-  }, []);
+  }, [weeklyEvents]);
 
   if (!model || !actions) return <p role="status">{message}</p>;
   const { editor, view, measurements, measurementView } = model;
@@ -376,6 +389,9 @@ function View() {
       weeklyStatuses={weeklyStatuses}
       planWeekly={actions.planWeekly}
       retryWeekly={actions.retryWeekly}
+      {...(actions.weeklyCommands && {
+        weeklyCommands: { ...actions.weeklyCommands, ...forms },
+      })}
       draftKeys={data?.draftKeys ?? []}
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}
