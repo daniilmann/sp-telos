@@ -1,9 +1,17 @@
 import { isObject, isRecordKeyOfKind, MAX_RECORD_BYTES, recordByteLength } from '../core/records';
+import {
+  connectAssistantKr,
+  type AssistantKrDocumentRequest,
+  type AssistantKrDocumentResponse,
+  type AssistantKrHostPort,
+} from '../platform/assistant-kr-document';
 import { createDraftStore, type DraftStore } from '../platform/draft-store';
+import type { AssistantKrScope } from './assistant-kr-proposals';
 
 export interface AssistantDraftScope {
   readonly profileId: string;
   readonly generation: number;
+  readonly lineId?: string;
 }
 
 export interface AssistantOwnerInput {
@@ -155,22 +163,49 @@ export type AssistantDraftRequest = { readonly scope: AssistantDraftScope } & (
 
 export type AssistantDraftResponse = boolean | AssistantDraftReadResult;
 
+export interface AssistantDocumentHandler {
+  (request: AssistantDraftRequest): Promise<AssistantDraftResponse>;
+  <Request extends AssistantKrDocumentRequest>(
+    request: Request,
+  ): Promise<AssistantKrDocumentResponse<Request>>;
+}
+
 export interface AssistantDraftDocumentPort {
-  connect(handle: (request: AssistantDraftRequest) => Promise<AssistantDraftResponse>): void;
+  readonly kr?: AssistantKrHostPort;
+  connect(handle: AssistantDocumentHandler): void;
 }
 
 function connectDraftDocument(port: AssistantDraftDocumentPort) {
   let boundScope: AssistantDraftScope | undefined;
+  let boundKrScope: AssistantKrScope | undefined;
+  let closed = false;
   const drafts = createAssistantDrafts({
     drafts: createDraftStore(),
     now: Date.now,
     getVerifiedScope: () => boundScope,
     verifyOwnerInput: (scope) => Promise.resolve(sameScope(scope, boundScope)),
   });
-
-  port.connect(async (request) => {
+  const kr = port.kr && connectAssistantKr(port.kr, () => boundKrScope);
+  if (kr) {
+    window.addEventListener('pagehide', () => {
+      boundKrScope = undefined;
+      boundScope = undefined;
+      closed = true;
+    });
+  }
+  function handle(request: AssistantDraftRequest): Promise<AssistantDraftResponse>;
+  function handle<Request extends AssistantKrDocumentRequest>(
+    request: Request,
+  ): Promise<AssistantKrDocumentResponse<Request>>;
+  async function handle(request: AssistantDraftRequest | AssistantKrDocumentRequest) {
     // Main revokes this document before opening another with a new scope.
-    boundScope ??= { ...request.scope };
+    if (!closed) {
+      boundScope ??= { ...request.scope };
+      const { lineId, profileId, generation } = request.scope;
+      if (kr && sameScope(request.scope, boundScope) && lineId?.trim()) {
+        boundKrScope ??= { lineId, profileId, generation };
+      }
+    }
     switch (request.operation) {
       case 'save':
         return drafts.save(request.scope, request.input);
@@ -180,8 +215,16 @@ function connectDraftDocument(port: AssistantDraftDocumentPort) {
         return request.throughGeneration < request.scope.generation
           ? drafts.clearAfterWipe(request.scope, request.throughGeneration)
           : false;
+      default:
+        if (kr) return kr(request);
+        return request.operation === 'kr-can-prepare-approval' ||
+          request.operation === 'kr-append-decision'
+          ? false
+          : undefined;
     }
-  });
+  }
+
+  port.connect(handle);
 }
 
 if (typeof window !== 'undefined') {

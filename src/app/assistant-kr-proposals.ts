@@ -1,10 +1,25 @@
 import {
-  DECISION_PREFIX,
+  buildDecisionWrite,
+  exactProposal,
+  openProposal,
+  prepareDecisionWrite,
+  readCanonical,
+  readProposal,
+  sameRecord,
+  sameSnapshot,
+  type AssistantDecisionInput,
+  type AssistantJournalAppend,
+  type AssistantJournalRecord,
+  type AssistantKrProposalState,
+  type AssistantKrSnapshot,
+  type AssistantPreparedDecision,
+  type AssistantRegisteredOffer,
+  type Proposal,
+} from '../core/assistant-kr-journal';
+import {
   isUnapprovedDecision,
   OFFERED_PREFIX,
   readOfferedMeasurement,
-  type AssistantDecision,
-  type AssistantDecisionRecord,
   type AssistantOfferedRecord,
   type UnapprovedDecision,
 } from '../core/assistant-kr-records';
@@ -13,6 +28,7 @@ import {
   canonicalJson,
   decodeAssistantKrRecord,
   decodeRecord,
+  isRecordKeyOfKind,
   isUuid,
   MAX_RECORD_BYTES,
   MODEL_VERSION,
@@ -25,11 +41,12 @@ import type { AssistantDraftScope } from './assistant-drafts';
 
 export type AssistantKrScope = AssistantDraftScope & { readonly lineId: string };
 type Entries = ReadSnapshot['entries'];
-type JournalWrite = { readonly key: string; readonly value: string };
-
 export interface AssistantKrPorts {
   getVerifiedScope(): AssistantKrScope | undefined;
-  readOwnerTurn(turnId: string): Promise<
+  readOwnerTurn(
+    turnId: string,
+    krRef: string,
+  ): Promise<
     | {
         readonly scope: AssistantKrScope;
         readonly text: string;
@@ -37,31 +54,23 @@ export interface AssistantKrPorts {
       }
     | undefined
   >;
-  readSnapshot(): Promise<ReadSnapshot>;
-  readJournal(lineId: string): Promise<Entries>;
+  readSnapshot(krRef: string): Promise<ReadSnapshot>;
+  readJournal(lineId: string, proposalId?: string): Promise<Entries>;
   // Insert once by key. A repeat may acknowledge the same bytes but cannot replace them.
-  appendJournal(lineId: string, write: JournalWrite): Promise<boolean>;
+  appendJournal(
+    lineId: string,
+    write: AssistantJournalRecord,
+    append: AssistantJournalAppend,
+  ): Promise<boolean>;
   now(): number;
   newId(): string;
-}
-
-interface Proposal {
-  readonly offered: AssistantOfferedRecord;
-  readonly offeredBytes: string;
-  readonly decision?: AssistantDecisionRecord;
-  readonly decisionBytes?: string;
-}
-
-interface KrSnapshot {
-  readonly bytes: string;
-  readonly wipeBytes: string | undefined;
 }
 
 interface Preview {
   readonly token: string;
   readonly scope: AssistantKrScope;
   readonly proposal: Proposal;
-  readonly snapshot: KrSnapshot;
+  readonly snapshot: AssistantKrSnapshot;
   readonly approvedValue: string;
 }
 
@@ -83,7 +92,7 @@ function liveKr(key: string, bytes: string | undefined): boolean {
   return decoded.ok && 'kind' in decoded.value && decoded.value.kind === 'kr';
 }
 
-function currentKr(snapshot: ReadSnapshot, key: string): KrSnapshot | undefined {
+function currentKr(snapshot: ReadSnapshot, key: string): AssistantKrSnapshot | undefined {
   const { entries, unreadKeys, readOnlyReason } = snapshot;
   const bytes = entries[key];
   const wipeBytes = entries[WIPE_KEY];
@@ -100,74 +109,8 @@ function currentKr(snapshot: ReadSnapshot, key: string): KrSnapshot | undefined 
   return { bytes, wipeBytes };
 }
 
-function readCanonical(key: string, bytes: string) {
-  const record = decodeAssistantKrRecord(key, bytes);
-  return record.ok && canonicalJson(record.value) === bytes ? record.value : undefined;
-}
-
-function readProposal(journal: Entries, lineId: string, id: string): Proposal | undefined {
-  const offeredKey = OFFERED_PREFIX + id;
-  const offeredBytes = journal[offeredKey];
-  if (offeredBytes === undefined) return undefined;
-  const offered = readCanonical(offeredKey, offeredBytes);
-  if (offered?.kind !== 'offered' || offered.lineId !== lineId) return undefined;
-
-  let proposal: Proposal = { offered, offeredBytes };
-  const seen = new Set<string>();
-  while (!proposal.decision || proposal.decision.status === 'deferred') {
-    // All decisions from the same head contend for one immutable key. A deferral
-    // opens a new slot without changing the existing decision.
-    const slot = proposal.decision?.ver ?? id;
-    if (seen.has(slot)) return undefined;
-    seen.add(slot);
-    const key = DECISION_PREFIX + slot;
-    const bytes = journal[key];
-    if (bytes === undefined) break;
-    const decision = readCanonical(key, bytes);
-    if (
-      decision?.kind !== 'decision' ||
-      decision.proposalId !== id ||
-      decision.lineId !== lineId ||
-      decision.offeredVer !== offered.ver ||
-      decision.previousDecisionVer !== proposal.decision?.ver ||
-      seen.has(decision.ver)
-    ) {
-      return undefined;
-    }
-    proposal = { offered, offeredBytes, decision, decisionBytes: bytes };
-  }
-  return proposal;
-}
-
-function openProposal(proposal: Proposal | undefined): proposal is Proposal {
-  return proposal !== undefined && (!proposal.decision || proposal.decision.status === 'deferred');
-}
-
 // For preflight sizing only. Every valid decision UUID has the same encoded length.
 const PREFLIGHT_DECISION_VER = '00000000-0000-4000-8000-000000000000';
-
-function buildDecisionWrite(
-  proposal: Proposal,
-  resolution: AssistantDecision,
-  ver: string,
-  at: number,
-): JournalWrite | undefined {
-  const { offered, decision } = proposal;
-  const key = DECISION_PREFIX + (decision?.ver ?? offered.proposalId);
-  const record: AssistantDecisionRecord = {
-    kind: 'decision',
-    v: MODEL_VERSION,
-    ver,
-    at,
-    proposalId: offered.proposalId,
-    lineId: offered.lineId,
-    offeredVer: offered.ver,
-    ...(decision && { previousDecisionVer: decision.ver }),
-    ...resolution,
-  };
-  const value = canonicalJson(record);
-  return decodeAssistantKrRecord(key, value).ok ? { key, value } : undefined;
-}
 
 export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
   const pending = new Map<string, { preview?: Preview }>();
@@ -187,31 +130,38 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
     }
   }
 
-  async function readJournal(scope: AssistantKrScope): Promise<Entries | undefined> {
+  async function readJournal(
+    scope: AssistantKrScope,
+    proposalId?: string,
+  ): Promise<Entries | undefined> {
     if (!isCurrent(scope)) return undefined;
-    const journal = await ports.readJournal(scope.lineId);
+    const journal = await ports.readJournal(scope.lineId, proposalId);
     return isCurrent(scope) ? journal : undefined;
   }
 
-  async function appendAndRead(scope: AssistantKrScope, write: JournalWrite) {
+  async function appendAndRead(
+    scope: AssistantKrScope,
+    write: AssistantJournalRecord,
+    append: AssistantJournalAppend,
+  ) {
     if (!isCurrent(scope)) return undefined;
     try {
-      await ports.appendJournal(scope.lineId, write);
+      await ports.appendJournal(scope.lineId, write, append);
     } catch {
       // A lost response can follow a completed append. Trust the readback.
     }
-    return readJournal(scope);
+    return readJournal(scope, append.proposalId);
   }
 
   async function readKr(scope: AssistantKrScope, key: string) {
-    if (!isCurrent(scope)) return undefined;
-    const snapshot = await ports.readSnapshot();
+    if (!isCurrent(scope) || !isRecordKeyOfKind(key, 'kr')) return undefined;
+    const snapshot = await ports.readSnapshot(key);
     return isCurrent(scope) ? currentKr(snapshot, key) : undefined;
   }
 
   async function loadProposal(scope: AssistantKrScope, proposalId: string) {
     if (!isUuid(proposalId)) return undefined;
-    const journal = await readJournal(scope);
+    const journal = await readJournal(scope, proposalId);
     return journal && readProposal(journal, scope.lineId, proposalId);
   }
 
@@ -230,72 +180,144 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
     return write ? { proposal, snapshot } : undefined;
   }
 
-  async function storeDecision(
+  async function storeDecision(scope: AssistantKrScope, prepared: AssistantPreparedDecision) {
+    const { offered, decision } = prepared;
+    const stored = await appendAndRead(scope, decision, { kind: 'decision', ...prepared });
+    return stored?.[decision.key] === decision.value && stored[offered.key] === offered.value;
+  }
+
+  function registerOfferedExact(
     scope: AssistantKrScope,
-    proposal: Proposal,
-    resolution: AssistantDecision,
-  ) {
-    const { offered, decision } = proposal;
-    const ver = ports.newId();
-    const at = ports.now();
-    if (ver === offered.proposalId || ver === decision?.ver) return false;
-    const write = buildDecisionWrite(proposal, resolution, ver, at);
-    if (!write) return false;
-    const stored = await appendAndRead(scope, write);
-    return (
-      stored?.[write.key] === write.value &&
-      stored[OFFERED_PREFIX + offered.proposalId] === proposal.offeredBytes
-    );
+    input: unknown,
+  ): Promise<AssistantRegisteredOffer | undefined> {
+    return inScope(scope, async (active) => {
+      const offer = readOfferedMeasurement(input);
+      if (!offer) return undefined;
+      const { krRef, quoteRef, turnId, value } = offer;
+      const proposalId = await assistantOfferedId(active.lineId, turnId, krRef, quoteRef);
+      if (!isCurrent(active)) return undefined;
+      const owner = await ports.readOwnerTurn(turnId, krRef);
+      if (
+        !owner ||
+        !isCurrent(active) ||
+        !sameScope(active, owner.scope) ||
+        typeof owner.text !== 'string' ||
+        recordByteLength(owner.text) > MAX_RECORD_BYTES ||
+        !matchesOwnerMeasurement(owner.text, quoteRef, value)
+      ) {
+        return undefined;
+      }
+      const admittedBytes = owner.krEntries[krRef];
+      const key = `${OFFERED_PREFIX}${proposalId}` as const;
+      const initial = await readJournal(active, proposalId);
+      if (!initial || admittedBytes === undefined) return undefined;
+      let first = initial[key];
+      // Byte equality also covers the version, closure fields and history.
+      const snapshot = await readKr(active, krRef);
+      if (snapshot?.bytes !== admittedBytes) return undefined;
+
+      const body: Omit<AssistantOfferedRecord, 'ver'> = {
+        ...offer,
+        kind: 'offered',
+        v: MODEL_VERSION,
+        proposalId,
+        lineId: active.lineId,
+      };
+      if (first === undefined) {
+        const record: AssistantOfferedRecord = { ...body, ver: ports.newId() };
+        const proposed = canonicalJson(record);
+        if (!decodeAssistantKrRecord(key, proposed).ok) return undefined;
+        const offered = { key, value: proposed };
+        first = (
+          await appendAndRead(active, offered, {
+            kind: 'offered',
+            proposalId,
+            offered,
+            snapshot,
+          })
+        )?.[key];
+      }
+      if (first === undefined) return undefined;
+      const stored = readCanonical(key, first);
+      if (stored?.kind !== 'offered') return undefined;
+      // In a race, compare with the persisted winner, ignoring time and version.
+      return canonicalJson({ ...body, at: stored.at, ver: stored.ver }) === first
+        ? { proposalId, offered: { key, value: first } }
+        : undefined;
+    });
   }
 
   return {
-    registerOffered(scope: AssistantKrScope, input: unknown): Promise<string | undefined> {
-      return inScope(scope, async (active) => {
-        const offer = readOfferedMeasurement(input);
-        if (!offer) return undefined;
-        const { krRef, quoteRef, turnId, value } = offer;
-        const proposalId = await assistantOfferedId(active.lineId, turnId, krRef, quoteRef);
-        if (!isCurrent(active)) return undefined;
-        const owner = await ports.readOwnerTurn(turnId);
-        if (
-          !owner ||
-          !isCurrent(active) ||
-          !sameScope(active, owner.scope) ||
-          typeof owner.text !== 'string' ||
-          recordByteLength(owner.text) > MAX_RECORD_BYTES ||
-          !matchesOwnerMeasurement(owner.text, quoteRef, value)
-        ) {
-          return undefined;
-        }
-        const admittedBytes = owner.krEntries[krRef];
-        const key = OFFERED_PREFIX + proposalId;
-        const initial = await readJournal(active);
-        if (!initial || admittedBytes === undefined) return undefined;
-        let first = initial[key];
-        // Byte equality also covers the version, closure fields and history.
-        if ((await readKr(active, krRef))?.bytes !== admittedBytes) return undefined;
+    registerOfferedExact,
+    async registerOffered(scope: AssistantKrScope, input: unknown): Promise<string | undefined> {
+      return (await registerOfferedExact(scope, input))?.proposalId;
+    },
 
-        const body: Omit<AssistantOfferedRecord, 'ver'> = {
-          ...offer,
-          kind: 'offered',
-          v: MODEL_VERSION,
-          proposalId,
-          lineId: active.lineId,
-        };
-        if (first === undefined) {
-          const record: AssistantOfferedRecord = { ...body, ver: ports.newId() };
-          const proposed = canonicalJson(record);
-          if (!decodeAssistantKrRecord(key, proposed).ok) return undefined;
-          first = (await appendAndRead(active, { key, value: proposed }))?.[key];
-        }
-        if (first === undefined) return undefined;
-        const stored = readCanonical(key, first);
-        if (stored?.kind !== 'offered') return undefined;
-        // In a race, compare with the persisted winner, ignoring time and version.
-        return canonicalJson({ ...body, at: stored.at, ver: stored.ver }) === first
-          ? proposalId
-          : undefined;
+    readMeasurementSnapshot(scope: AssistantKrScope, krRef: string) {
+      return inScope(scope, (active) => readKr(active, krRef));
+    },
+
+    readProposalState(
+      scope: AssistantKrScope,
+      proposalId: string,
+    ): Promise<AssistantKrProposalState | undefined> {
+      return inScope(scope, async (active) => {
+        const proposal = await loadProposal(active, proposalId);
+        return proposal && exactProposal(proposal);
       });
+    },
+
+    prepareDecision(scope: AssistantKrScope, input: AssistantDecisionInput) {
+      return inScope(scope, async (active) => {
+        const { proposalId, ver, at, status } = input;
+        const proposal = await loadProposal(active, proposalId);
+        if (!openProposal(proposal) || proposal.decision?.status === status) return undefined;
+        if (status === 'approved') {
+          const snapshot = await readKr(active, proposal.offered.krRef);
+          if (!sameSnapshot(input.snapshot, snapshot)) return undefined;
+          return prepareDecisionWrite(
+            proposal,
+            { status, approvedValue: input.approvedValue },
+            ver,
+            at,
+            snapshot,
+          );
+        }
+        return prepareDecisionWrite(proposal, { status }, ver, at);
+      });
+    },
+
+    async appendDecision(
+      scope: AssistantKrScope,
+      prepared: AssistantPreparedDecision,
+    ): Promise<boolean> {
+      return (
+        (await inScope(scope, async (active) => {
+          const { proposalId, decision, offered, previousDecision, snapshot } = prepared;
+          const record = readCanonical(decision.key, decision.value);
+          const proposal = await loadProposal(active, proposalId);
+          if (record?.kind !== 'decision' || !proposal || record.proposalId !== proposalId)
+            return false;
+          const current = exactProposal(proposal);
+          if (!sameRecord(offered, current.offered)) return false;
+          if (record.status === 'approved') {
+            if (!sameSnapshot(snapshot, await readKr(active, proposal.offered.krRef))) return false;
+          } else if (snapshot !== undefined) return false;
+          if (sameRecord(decision, current.decision)) return true;
+          if (
+            !openProposal(proposal) ||
+            !sameRecord(previousDecision, current.decision) ||
+            proposal.decision?.status === record.status
+          )
+            return false;
+          const resolution =
+            record.status === 'approved'
+              ? { status: record.status, approvedValue: record.approvedValue }
+              : { status: record.status };
+          const exact = prepareDecisionWrite(proposal, resolution, record.ver, record.at, snapshot);
+          return !!exact && sameRecord(decision, exact.decision) && storeDecision(active, exact);
+        })) ?? false
+      );
     },
 
     async canPrepareApproval(
@@ -350,17 +372,15 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
             return false;
           }
           const snapshot = await readKr(active, proposal.offered.krRef);
-          if (
-            !snapshot ||
-            snapshot.bytes !== preview.snapshot.bytes ||
-            snapshot.wipeBytes !== preview.snapshot.wipeBytes
-          ) {
-            return false;
-          }
-          return storeDecision(active, proposal, {
-            status: 'approved',
-            approvedValue: preview.approvedValue,
-          });
+          if (!sameSnapshot(preview.snapshot, snapshot)) return false;
+          const prepared = prepareDecisionWrite(
+            proposal,
+            { status: 'approved', approvedValue: preview.approvedValue },
+            ports.newId(),
+            ports.now(),
+            snapshot,
+          );
+          return !!prepared && storeDecision(active, prepared);
         })) ?? false
       );
     },
@@ -375,7 +395,8 @@ export function createAssistantKrCoordinator(ports: AssistantKrPorts) {
         (await inScope(scope, async (active) => {
           const proposal = await loadProposal(active, proposalId);
           if (!openProposal(proposal) || proposal.decision?.status === status) return false;
-          return storeDecision(active, proposal, { status });
+          const prepared = prepareDecisionWrite(proposal, { status }, ports.newId(), ports.now());
+          return !!prepared && storeDecision(active, prepared);
         })) ?? false
       );
     },

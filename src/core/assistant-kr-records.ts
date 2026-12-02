@@ -31,6 +31,8 @@ interface Measurement {
   readonly agent: Agent;
 }
 
+export type AssistantOfferedMeasurement = Measurement & { readonly offeredAtUtc: string };
+
 export type AssistantOfferedRecord = Measurement &
   RecordVersion<typeof MODEL_VERSION> & {
     readonly kind: 'offered';
