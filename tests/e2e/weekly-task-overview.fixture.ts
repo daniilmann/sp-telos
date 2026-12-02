@@ -86,9 +86,10 @@ export async function openOverview(
   firstBoundaryResponse: BoundaryResponse = 'fresh',
   activeTask?: ActiveTask,
   beforeLoad?: (page: Page) => Promise<void>,
+  at = initialTime,
 ) {
   if (activeTask) {
-    await page.clock.setFixedTime(initialTime);
+    await page.clock.setFixedTime(at);
   } else {
     await page.clock.install({ time: initialTime - 1_000 });
     await page.clock.pauseAt(initialTime);
@@ -398,13 +399,11 @@ export async function openOverview(
   if (!activeTask) await page.clock.runFor(250);
 
   const overview = page.getByRole('region', { name: 'Недельный обзор' });
-  await expect(
-    overview.getByText(
-      activeTask?.priorityMode === 'legacy'
-        ? 'Только чтение. Эта версия приложения не поддерживает недельные действия.'
-        : oldEndDate,
-      { exact: true },
-    ),
-  ).toBeVisible();
+  const endDate = at < cutoff ? oldEndDate : newEndDate;
+  const heading =
+    activeTask?.priorityMode === 'legacy'
+      ? 'Только чтение. Эта версия приложения не поддерживает недельные действия.'
+      : endDate;
+  await expect(overview.getByText(heading, { exact: true })).toBeVisible();
   return overview;
 }
