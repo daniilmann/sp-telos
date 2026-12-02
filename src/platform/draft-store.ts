@@ -1,6 +1,16 @@
 import { canonicalJson } from '../core/records';
 import { claimDraft, isDraft, matchesExactDraft, putDraft } from './draft-store-put';
-import { createWeeklyDraftProbe, type WeeklyRemoval } from './draft-store-weekly-removal';
+import {
+  createWeeklyDraftProbe,
+  type WeeklyDraftProbe,
+  type WeeklyRemoval,
+} from './draft-store-weekly-removal';
+
+export type {
+  WeeklyDraftInspection,
+  WeeklyDraftProbe,
+  WeeklyRemovalOutcome,
+} from './draft-store-weekly-removal';
 
 const DATABASE_NAME = 'sp-telos-drafts';
 const STORE_NAME = 'drafts';
@@ -50,6 +60,7 @@ export interface DraftStore {
 }
 
 export interface WeeklyDraftStore extends DraftStore {
+  claimWeekly(key: string, draft: Draft, replace?: Draft): Promise<boolean>;
   prepareWeeklyRemoval(
     key: string,
     expected: Draft,
@@ -57,17 +68,6 @@ export interface WeeklyDraftStore extends DraftStore {
     signal: AbortSignal,
   ): Promise<WeeklyDraftProbe>;
 }
-
-export type WeeklyDraftInspection =
-  | { kind: 'absent' }
-  | { kind: 'different' }
-  | { kind: 'matched'; enqueueDelete: () => boolean };
-
-export type WeeklyDraftProbe = (
-  signal: AbortSignal,
-  inspected: (draft: WeeklyDraftInspection) => undefined,
-  failed: () => undefined,
-) => undefined;
 
 type Factory = Pick<IDBFactory, 'open'>;
 type Value = Draft | string | undefined;
@@ -322,6 +322,30 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     }
   }
 
+  async function claim(
+    key: string,
+    draft: Draft,
+    weekly: boolean,
+    replace?: Draft,
+  ): Promise<boolean> {
+    if (key === WIPE_VERSION_KEY || pending.has(key) || claims.has(key)) return false;
+    claims.add(key);
+    try {
+      const claimed = await claimDraft(
+        database(),
+        STORE_NAME,
+        FLUSH_TIMEOUT_MS,
+        key,
+        structuredClone(draft),
+        () => !pending.has(key),
+        replace === undefined ? undefined : structuredClone(replace),
+      );
+      return claimed && (weekly || (await flush()).ok) && !pending.has(key);
+    } finally {
+      claims.delete(key);
+    }
+  }
+
   return {
     flush,
     read,
@@ -352,23 +376,8 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       enqueue(key, undefined);
     },
-    async claim(key, draft) {
-      if (key === WIPE_VERSION_KEY || pending.has(key) || claims.has(key)) return false;
-      claims.add(key);
-      try {
-        const claimed = await claimDraft(
-          database(),
-          STORE_NAME,
-          FLUSH_TIMEOUT_MS,
-          key,
-          structuredClone(draft),
-          () => !pending.has(key),
-        );
-        return claimed && (await flush()).ok && !pending.has(key);
-      } finally {
-        claims.delete(key);
-      }
-    },
+    claim: (key, draft) => claim(key, draft, false),
+    claimWeekly: (key, draft, replace) => claim(key, draft, true, replace),
     markObserved(key, expected, ver, stillCurrent) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       if (pending.has(key)) return undefined;
@@ -397,15 +406,8 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     async prepareWeeklyRemoval(key, expected, isCurrent, signal) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       const original = structuredClone(expected);
-      const current = () => {
-        try {
-          return !signal.aborted && isCurrent();
-        } catch {
-          return false;
-        }
-      };
       return createWeeklyDraftProbe(await database(), STORE_NAME, key, {
-        current,
+        current: isCurrent,
         signal,
         isFree: () => !pending.has(key) && !claims.has(key),
         matches: (stored) => matchesExactDraft(stored, original),

@@ -6,19 +6,18 @@ import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
+import { createWeeklyTaskDraft, type WeeklyDraftStatus } from './app/weekly-task-draft';
 import { createWeeklyTaskOverview, type WeeklyTaskOverviewView } from './app/weekly-task-overview';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
 import {
-  createHostFacade,
   enumerationTimeout,
   newId,
   now,
   type EditorFacade,
   type ReadSnapshot,
 } from './platform/facade';
-import { send } from './platform/iframe-messaging';
-import { bindWeeklyTaskReader } from './platform/weekly-tasks';
+import { createIframeFacade, send } from './platform/iframe-messaging';
 import { App } from './ui/App';
 
 type RefreshHook =
@@ -46,6 +45,8 @@ interface ViewActions {
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly planWeekly?: (taskId: string) => void;
+  readonly retryWeekly?: (taskId: string) => void;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -67,6 +68,9 @@ function View() {
   }>();
   const [links, setLinks] = useState(emptyLinks);
   const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
+  const [weeklyStatuses, setWeeklyStatuses] = useState<
+    ReadonlyMap<string, { readonly status: WeeklyDraftStatus; readonly removalFailed?: true }>
+  >(new Map());
   const [message, setMessage] = useState('Загрузка…');
   const [model, setModel] = useState<{
     editor: GoalEditor;
@@ -84,11 +88,9 @@ function View() {
     let hookFailure = '';
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
-    const host = createHostFacade();
+    const host = createIframeFacade({});
     const facade: EditorFacade = {
       ...host,
-      apply: (plan, onIncomplete) =>
-        send({ cmd: 'apply', plan }, onIncomplete ? { onIncomplete } : undefined),
       async read(keys?: readonly string[]) {
         const stamp = ++readNumber;
         const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
@@ -125,11 +127,27 @@ function View() {
     let readListLinks: Parameters<typeof createWeeklyTaskOverview>[0]['readLinks'];
     let boundary: number | undefined;
     let boundaryTimer: ReturnType<typeof setTimeout> | undefined;
+    let latestWeekly: WeeklyTaskOverviewView | undefined;
+    let editorOpen = false;
+
+    function currentPlan(taskId: string) {
+      if (
+        editorOpen ||
+        !latestWeekly?.week ||
+        latestWeekly.readError ||
+        latestWeekly.readOnlyReason
+      )
+        return;
+      const current = latestWeekly.groups.backlog.find(({ id, stale }) => id === taskId && !stale);
+      if (current?.actionRow) return { row: current.actionRow, week: latestWeekly.week };
+    }
+
     const overview = createWeeklyTaskOverview({
-      readOverview: bindWeeklyTaskReader(PluginAPI),
+      readOverview: host.readWeeklyOverview,
       readLinks: () => readListLinks(),
       drafts,
       publish(view) {
+        latestWeekly = view;
         setWeekly(view);
         const endUtc = view.week?.endUtc;
         if (endUtc === boundary && boundaryTimer !== undefined) return;
@@ -141,16 +159,40 @@ function View() {
         boundaryTimer = setTimeout(refreshBoundary, delay > 0 ? delay : boundaryRetryMs);
       },
     });
+    const weeklyDraft =
+      host.weekly &&
+      createWeeklyTaskDraft({
+        ...host.weekly,
+        drafts,
+        currentPlan,
+        sendIntent: host.apply,
+        onAccepted: refresh,
+        onStatus(status) {
+          setWeeklyStatuses((previous) => new Map(previous).set(status.taskId, { status }));
+        },
+        onRemoval(taskId, outcome) {
+          if (outcome === 'failed') {
+            setWeeklyStatuses((previous) => {
+              const attempt = previous.get(taskId);
+              return attempt
+                ? new Map(previous).set(taskId, { ...attempt, removalFailed: true })
+                : previous;
+            });
+          }
+          refresh();
+        },
+      });
     showEditors();
 
     function showEditors() {
-      if (active)
-        setModel({
-          editor,
-          view: editor.view(),
-          measurements,
-          measurementView: measurements.view(),
-        });
+      if (!active) return;
+      const view = editor.view();
+      if (weeklyDraft && !editorOpen && view.key) {
+        weeklyDraft.suspend();
+        setWeeklyStatuses(new Map());
+      }
+      editorOpen = Boolean(view.key);
+      setModel({ editor, view, measurements, measurementView: measurements.view() });
     }
 
     async function publish(snapshot: ReadSnapshot, readReferences = host.readBaseReferences) {
@@ -243,6 +285,15 @@ function View() {
     }
     setActions({
       load: refresh,
+      ...(weeklyDraft && {
+        planWeekly(taskId: string) {
+          const current = currentPlan(taskId);
+          if (current) void weeklyDraft.plan(current.row, current.week);
+        },
+        retryWeekly(taskId: string) {
+          if (!editorOpen) void weeklyDraft.retry(taskId);
+        },
+      }),
       open(key) {
         void openCard(key);
       },
@@ -297,6 +348,8 @@ function View() {
       },
     });
     document.addEventListener('visibilitychange', refreshVisible);
+    const closeWeekly = () => weeklyDraft?.close();
+    window.addEventListener('pagehide', closeWeekly);
     void load(true);
     const draftWatch = setInterval(() => {
       void editor.checkDraft();
@@ -305,9 +358,11 @@ function View() {
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', refreshVisible);
+      window.removeEventListener('pagehide', closeWeekly);
       clearTimeout(boundaryTimer);
       clearInterval(draftWatch);
       overview.close();
+      closeWeekly();
       measurements.close();
       editor.close();
     };
@@ -325,6 +380,9 @@ function View() {
       records={data ? goalRecords(data.snapshot) : {}}
       links={links}
       weekly={weekly}
+      weeklyStatuses={weeklyStatuses}
+      planWeekly={actions.planWeekly}
+      retryWeekly={actions.retryWeekly}
       draftKeys={data?.draftKeys ?? []}
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}

@@ -3,11 +3,22 @@ import type { PlanState } from '../core/plan';
 import type { TaskMeta } from '../core/records';
 import type { BaseReferences } from '../platform/base-references';
 import type { Draft, DraftStore } from '../platform/draft-store';
+import type {
+  WeeklyActionRow,
+  WeeklyState,
+  WeeklyTimeStatus,
+  WeeklyWeek,
+} from '../platform/weekly-task-api';
 import { editorRecordAt, recordAt } from './commands';
+import { weeklyDraftKey } from './weekly-task-draft';
 
 type TaskIdentity = Readonly<Pick<Task, 'id'> & Partial<Pick<Task, 'title'>>>;
-const weeklyStates = ['backlog', 'planned', 'closed', 'cancelled'] as const;
-type WeeklyState = (typeof weeklyStates)[number];
+const weeklyStates = [
+  'backlog',
+  'planned',
+  'closed',
+  'cancelled',
+] as const satisfies readonly WeeklyState[];
 
 const priorities = { low: 1, medium: 2, high: 3 } as const;
 type PriorityName = keyof typeof priorities;
@@ -33,17 +44,14 @@ export interface OverviewTaskProperties extends TaskIdentity {
 
 interface WeeklyTask extends OverviewTaskProperties {
   readonly state: WeeklyState;
+  readonly actionRow?: WeeklyActionRow;
   readonly lastReturn?: ReturnFact;
   readonly cancellation?: TransitionReason;
   readonly lastAdjustment?: TransitionReason;
 }
 
-export interface OverviewWeek {
-  readonly startUtc: number;
-  readonly endUtc: number;
-  readonly endDate: string;
-  readonly zone: string;
-  readonly timeStatus: 'confirmed' | 'localEstimate' | 'crossesWeekBoundary';
+export interface OverviewWeek extends WeeklyWeek {
+  readonly timeStatus: WeeklyTimeStatus;
 }
 
 interface WeeklyTaskSet {
@@ -90,10 +98,12 @@ interface OverviewRow extends TaskIdentity {
   readonly priority?: Priority;
   readonly lastReturn?: ReturnFact;
   readonly cancellation?: TransitionReason;
+  readonly cancellationUnknown?: true;
   readonly lastAdjustment?: TransitionReason;
   readonly links?: TaskLinks;
   readonly draft?: Draft;
   readonly stale?: true;
+  readonly actionRow?: WeeklyActionRow;
 }
 
 export interface WeeklyTaskOverviewView {
@@ -209,12 +219,14 @@ export function projectWeeklyTaskOverview(
   }
 
   for (const { task, archived } of uniqueTasks(read.active.tasks, read.archive.tasks)) {
-    const { lastReturn, cancellation, lastAdjustment } = task;
+    const { lastReturn, cancellation, lastAdjustment, actionRow } = task;
     groups[task.state].push({
       ...baseRow(task, archived),
       ...(lastReturn && { lastReturn }),
       ...(task.state === 'cancelled' && cancellation && { cancellation }),
+      ...(task.state === 'cancelled' && !cancellation && { cancellationUnknown: true }),
       ...(lastAdjustment && { lastAdjustment }),
+      ...(actionRow && { actionRow }),
     });
   }
   return {
@@ -264,10 +276,6 @@ function withWeeklyDrafts(
     });
   }
   return { ...view, groups };
-}
-
-function weeklyDraftKey(id: string): string {
-  return `weekly:${id}`;
 }
 
 async function observeDraft(

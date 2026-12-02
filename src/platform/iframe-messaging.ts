@@ -1,5 +1,6 @@
 // Iframe side of the PLUGIN_MESSAGE bridge to plugin.js.
 import type { ApplyingQuery, Command, CompatibilityQuery } from '../app/commands';
+import type { Plan } from '../core/plan';
 import {
   createHostFacade,
   newId,
@@ -8,6 +9,8 @@ import {
   type PlanHandoff,
   type ReadSnapshot,
 } from './facade';
+import type { WeeklyIntentReply, WeeklyIntentRequest } from './weekly-task-api';
+import { bindWeeklyIntentMethods, bindWeeklyTaskReader } from './weekly-tasks';
 
 const TIMEOUT_MS = 30_000;
 const INCOMPLETE_MS = 60_000;
@@ -132,9 +135,25 @@ function sendRequest(
 }
 
 export function createIframeFacade(options: SendOptions) {
+  const weekly = bindWeeklyIntentMethods(PluginAPI);
+
+  function apply(plan: Plan, onIncomplete?: HandoffObserver): Promise<PlanHandoff>;
+  function apply(request: WeeklyIntentRequest): Promise<WeeklyIntentReply>;
+  async function apply(plan: Plan | WeeklyIntentRequest, onIncomplete?: HandoffObserver) {
+    if ('intent' in plan) {
+      if (!weekly) throw new Error('weeklyTaskUnavailable');
+      return weekly.sendWeeklyTaskIntent(plan, newId());
+    }
+    return send({ cmd: 'apply', plan }, onIncomplete ? { ...options, onIncomplete } : options);
+  }
+
+  const editor = { ...createHostFacade(), apply } satisfies EditorFacade;
   return {
-    ...createHostFacade(),
-    apply: (plan, onIncomplete) =>
-      send({ cmd: 'apply', plan }, onIncomplete ? { ...options, onIncomplete } : options),
-  } satisfies EditorFacade;
+    ...editor,
+    readWeeklyOverview: bindWeeklyTaskReader(PluginAPI, weekly !== undefined),
+    weekly: weekly && {
+      readSaveState: weekly.getWeeklyTaskSaveState,
+      applyWeeklyTaskSave: weekly.applyWeeklyTaskSave,
+    },
+  };
 }

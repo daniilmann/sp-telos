@@ -4,20 +4,23 @@ import type {
   OverviewWeek,
   WeeklyOverviewRead,
 } from '../app/weekly-task-overview';
+import type {
+  WeeklyActionRow,
+  WeeklyIntentMethods,
+  WeeklyWriteAvailability,
+} from './weekly-task-api';
 
 type TaskReader = Pick<typeof PluginAPI, 'getTasks' | 'getArchivedTasks'>;
 
 // Read fields from packages/plugin-api/src/weekly-task-types.ts in the fork.
-// The pinned API package predates this method. Tokens and write capabilities stay at the host.
+// The pinned API package predates these methods.
 interface WeeklyTaskOverview {
   readonly version: number;
   readonly week: Omit<OverviewWeek, 'timeStatus'>;
   readonly timeStatus: OverviewWeek['timeStatus'];
   readonly completeness: Readonly<Record<'active' | 'young' | 'old', boolean>>;
-  readonly rows: readonly {
-    readonly taskId: string;
-    readonly source: 'active' | 'archive';
-    readonly state: 'backlog' | 'planned' | 'closed' | 'cancelled';
+  readonly writeAvailability: WeeklyWriteAvailability;
+  readonly rows: readonly (WeeklyActionRow & {
     readonly deadlineDay: string | null;
     readonly deadlineWithTime: number | null;
     readonly priority: 1 | 2 | 3 | null;
@@ -29,7 +32,33 @@ interface WeeklyTaskOverview {
       readonly reason?: string;
     } | null;
     readonly lastAdjustment: { readonly transitionId: string; readonly reason: string } | null;
-  }[];
+  })[];
+}
+
+const readOnlyReason = 'Недельный обзор доступен только для чтения.';
+
+type WeeklyOverviewMethod = { getWeeklyTaskOverview(): Promise<WeeklyTaskOverview> };
+
+export function bindWeeklyIntentMethods(api: TaskReader): WeeklyIntentMethods | undefined {
+  const methods: TaskReader & Partial<WeeklyIntentMethods & WeeklyOverviewMethod> = api;
+  const {
+    getWeeklyTaskOverview,
+    getWeeklyTaskSaveState,
+    sendWeeklyTaskIntent,
+    applyWeeklyTaskSave,
+  } = methods;
+  if (
+    typeof getWeeklyTaskOverview !== 'function' ||
+    typeof getWeeklyTaskSaveState !== 'function' ||
+    typeof sendWeeklyTaskIntent !== 'function' ||
+    typeof applyWeeklyTaskSave !== 'function'
+  )
+    return undefined;
+  return {
+    getWeeklyTaskSaveState: getWeeklyTaskSaveState.bind(api),
+    sendWeeklyTaskIntent: sendWeeklyTaskIntent.bind(api),
+    applyWeeklyTaskSave: applyWeeklyTaskSave.bind(api),
+  };
 }
 
 function nativeProperties(task: Task): OverviewTaskProperties {
@@ -50,11 +79,12 @@ function nativeProperties(task: Task): OverviewTaskProperties {
   };
 }
 
-function weeklyTask(row: WeeklyTaskOverview['rows'][number]) {
+function weeklyTask(row: WeeklyTaskOverview['rows'][number], writable: boolean) {
   return {
     id: row.taskId,
     state: row.state,
     priority: row.priority,
+    ...(writable && { actionRow: row }),
     ...(row.deadlineDay !== null && { deadline: row.deadlineDay }),
     ...(row.deadlineWithTime !== null && { deadlineAt: row.deadlineWithTime }),
     ...(row.cancellation && { cancellation: row.cancellation }),
@@ -63,28 +93,36 @@ function weeklyTask(row: WeeklyTaskOverview['rows'][number]) {
   };
 }
 
-function adaptOverview(overview: WeeklyTaskOverview): WeeklyOverviewRead {
+function adaptOverview(overview: WeeklyTaskOverview, canWrite: boolean): WeeklyOverviewRead {
   if (overview.version !== 1) throw new Error('Unsupported weekly task overview');
   const { active, young, old } = overview.completeness;
+  const writable = canWrite && overview.writeAvailability.available;
   return {
     kind: 'weekly',
     week: { ...overview.week, timeStatus: overview.timeStatus },
     active: {
       complete: active,
-      tasks: overview.rows.filter(({ source }) => source === 'active').map(weeklyTask),
+      tasks: overview.rows
+        .filter(({ source }) => source === 'active')
+        .map((row) => weeklyTask(row, writable)),
     },
     archive: {
       complete: young && old,
-      tasks: overview.rows.filter(({ source }) => source === 'archive').map(weeklyTask),
+      tasks: overview.rows
+        .filter(({ source }) => source === 'archive')
+        .map((row) => weeklyTask(row, writable)),
     },
-    readOnlyReason: 'Недельный обзор доступен только для чтения.',
+    ...(!writable && { readOnlyReason }),
   };
 }
 
-export function bindWeeklyTaskReader(api: TaskReader): () => Promise<WeeklyOverviewRead> {
+export function bindWeeklyTaskReader(
+  api: TaskReader,
+  canWrite = false,
+): () => Promise<WeeklyOverviewRead> {
   if ('getWeeklyTaskOverview' in api && typeof api.getWeeklyTaskOverview === 'function') {
     const read = (api.getWeeklyTaskOverview as () => Promise<WeeklyTaskOverview>).bind(api);
-    return async () => adaptOverview(await read());
+    return async () => adaptOverview(await read(), canWrite);
   }
 
   return async () => {

@@ -3,7 +3,9 @@ import type { Draft } from './draft-store';
 
 const BYTE_LIMIT = 1024 * 1024;
 const encoder = new TextEncoder();
-type PutGuard = { claim: () => boolean } | { replace: (stored: unknown) => boolean };
+type PutGuard =
+  | { claim: (stored: unknown) => boolean; add: boolean }
+  | { replace: (stored: unknown) => boolean };
 
 function draftBytes(value: unknown): number {
   // The other stored value is the wipe version, a string outside the draft budget.
@@ -24,14 +26,14 @@ export function putDraft(
   const previous: IDBRequest<unknown> = store.get(key);
   previous.onsuccess = () => {
     try {
-      if ('claim' in guard && (!guard.claim() || previous.result !== undefined)) {
+      if ('claim' in guard && !guard.claim(previous.result)) {
         transaction.abort();
         return;
       }
       if ('replace' in guard && !guard.replace(previous.result)) return;
       const total = rows.result.reduce<number>((sum, row) => sum + draftBytes(row), 0);
       if (total - draftBytes(previous.result) + draftBytes(draft) <= BYTE_LIMIT) {
-        if ('claim' in guard) store.add(draft, key);
+        if ('claim' in guard && guard.add) store.add(draft, key);
         else store.put(draft, key);
         return;
       }
@@ -67,6 +69,7 @@ export function claimDraft(
   key: string,
   draft: Draft,
   applicable: () => boolean,
+  replace?: Draft,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let transaction: IDBTransaction | undefined;
@@ -98,7 +101,9 @@ export function claimDraft(
           finish(false);
         };
         putDraft(transaction, transaction.objectStore(storeName), key, draft, {
-          claim: applicable,
+          claim: (stored) =>
+            applicable() && (replace ? matchesExactDraft(stored, replace) : stored === undefined),
+          add: replace === undefined,
         });
       })
       .catch(() => {

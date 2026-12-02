@@ -1,6 +1,8 @@
 // Entry of plugin.js: an es2020 IIFE script.
 import { isApplyingQuery, isCommand, isCompatibilityQuery } from './app/commands';
+import { isObject } from './core/records';
 import { apply, checkCompatibility } from './platform/sp-facade';
+import type { WeeklyIntentRequest, WeeklyMessageContext } from './platform/weekly-task-api';
 
 const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
 
@@ -26,9 +28,32 @@ let tail = startup;
 const applying = new Set<string>();
 const editCooldowns = new Map<string, Promise<void>>();
 
+function enqueue<T>(run: () => Promise<T>): Promise<T> {
+  const result = tail.then(run);
+  tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 // The host binds the original iframe window and bridge generation before forwarding the body.
 if (typeof PluginAPI.onMessage === 'function') {
-  PluginAPI.onMessage((message: unknown) => {
+  PluginAPI.onMessage((message: unknown, context?: WeeklyMessageContext) => {
+    if (isObject(message) && message.cmd === 'weeklyTaskIntent') {
+      if (!context?.isCurrent()) return Promise.reject(new Error('weeklyTaskUnavailable'));
+      // The host has parsed the DTO and will compare it with the original before admission.
+      const { mode, intent } = message as unknown as WeeklyIntentRequest;
+      return context.runWeeklyIntent({ mode, intent }, (run) =>
+        enqueue(async () => {
+          if (!context.isCurrent()) throw new Error('weeklyTaskUnavailable');
+          const { readOnlyReason } = await checkCompatibility();
+          if (readOnlyReason) throw new Error(readOnlyReason);
+          if (!context.isCurrent()) throw new Error('weeklyTaskUnavailable');
+          return run();
+        }),
+      );
+    }
     if (isCompatibilityQuery(message)) return startup.then(compatibilityReason);
     if (isApplyingQuery(message)) return Promise.resolve(applying.has(message.requestId));
     if (!isCommand(message)) return Promise.reject(new Error('Некорректная команда плагина.'));
@@ -39,16 +64,13 @@ if (typeof PluginAPI.onMessage === 'function') {
         return Promise.reject(new Error('План с таким идентификатором уже выполняется.'));
       applying.add(requestId);
     }
-    const result = tail
-      .then(() => apply(plan, message, editCooldowns))
-      .finally(() => {
+    return enqueue(async () => {
+      try {
+        return await apply(plan, message, editCooldowns);
+      } finally {
         if (requestId !== undefined) applying.delete(requestId);
-      });
-    tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
+      }
+    });
   });
 }
 

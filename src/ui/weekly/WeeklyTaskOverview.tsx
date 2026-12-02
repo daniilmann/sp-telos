@@ -1,10 +1,89 @@
+import { saveMessage } from '../../app/save-status';
+import { canPlan, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
 import type { OverviewWeek, WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 
-interface TaskActions {
+export interface WeeklyActions {
+  readonly weeklyStatuses: ReadonlyMap<
+    string,
+    { readonly status: WeeklyDraftStatus; readonly removalFailed?: true }
+  >;
+  readonly planWeekly: ((taskId: string) => void) | undefined;
+  readonly retryWeekly: ((taskId: string) => void) | undefined;
+}
+
+interface TaskActions extends WeeklyActions {
   readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
+}
+
+function weeklyStatusMessage(status: WeeklyDraftStatus): string {
+  switch (status.state) {
+    case 'changed':
+      return 'Неделя или состояние задачи изменились. Проверьте текущий недельный обзор.';
+    case 'rejected':
+      return 'Запрос отклонён. Проверьте текущий недельный обзор.';
+    case 'superseded':
+      return 'Изменение заменено';
+    case 'waiting':
+      return 'Ожидается актуальная неделя и доступность планирования.';
+    case 'saved':
+      return saveMessage(status);
+    default:
+      return saveMessage({ state: status.state });
+  }
+}
+
+function WeeklyPlan({
+  row,
+  weeklyStatuses,
+  planWeekly,
+  retryWeekly,
+}: WeeklyActions & { readonly row: Row }) {
+  const { status, removalFailed } = weeklyStatuses.get(row.id) ?? {};
+  const state = status?.state;
+  const planAvailable = planWeekly && !row.stale && canPlan(row.actionRow);
+  const retry =
+    retryWeekly &&
+    (removalFailed ||
+      state === 'retry' ||
+      (status?.state === 'unknown' && !status.checking) ||
+      (!state && row.draft));
+  const plan =
+    planAvailable && (!state || state === 'waiting' || state === 'changed' || state === 'rejected');
+  return (
+    <>
+      {plan && !retry && (
+        <button
+          type="button"
+          onClick={() => {
+            planWeekly(row.id);
+          }}
+        >
+          В план на эту неделю
+        </button>
+      )}
+      {retry && (
+        <button
+          type="button"
+          onClick={() => {
+            retryWeekly(row.id);
+          }}
+        >
+          Повторить
+        </button>
+      )}
+      {status && <p role="status">{weeklyStatusMessage(status)}</p>}
+      {(removalFailed || (status?.state === 'unknown' && status.draftError)) && (
+        <p class="callout callout--warning" role="status">
+          {removalFailed
+            ? 'Не удалось удалить локальный черновик.'
+            : 'Не удалось обработать локальный черновик.'}
+        </p>
+      )}
+    </>
+  );
 }
 
 const groups = [
@@ -58,7 +137,7 @@ function TaskLinks({ links }: { readonly links: NonNullable<Row['links']> }) {
   );
 }
 
-function TaskRow({ row, openTask, openSource }: TaskActions & { readonly row: Row }) {
+function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { readonly row: Row }) {
   const { id, title, archived, deadline, deadlineAt, priority, lastReturn, cancellation } = row;
   return (
     <li class="list-item">
@@ -106,10 +185,12 @@ function TaskRow({ row, openTask, openSource }: TaskActions & { readonly row: Ro
           </p>
         )}
         {cancellation && <p>Причина отмены: {cancellation.reason}</p>}
+        {row.cancellationUnknown && <p>Причина отмены неизвестна.</p>}
         {row.lastAdjustment && <p>Причина снятия с плана: {row.lastAdjustment.reason}</p>}
         {row.links && <TaskLinks links={row.links} />}
         {row.stale && <p class="text-muted">Данные задачи требуют обновления.</p>}
         {row.draft && <p class="callout callout--warning">Есть локальный недельный черновик.</p>}
+        <WeeklyPlan row={row} {...weekly} />
       </div>
     </li>
   );
@@ -130,6 +211,7 @@ export function WeeklyTaskOverview({
   view,
   ...actions
 }: TaskActions & { readonly view: WeeklyTaskOverviewView | undefined }) {
+  const rowActions = { ...actions, planWeekly: view?.readError ? undefined : actions.planWeekly };
   return (
     <section class="stack" aria-labelledby="weekly-task-heading">
       <h2 id="weekly-task-heading">Недельный обзор</h2>
@@ -151,14 +233,14 @@ export function WeeklyTaskOverview({
       {view?.legacyRows && (
         <>
           <p class="text-muted">Полнота архива неизвестна.</p>
-          <TaskRows rows={view.legacyRows} {...actions} />
+          <TaskRows rows={view.legacyRows} {...rowActions} />
         </>
       )}
       {view?.activeComplete !== undefined &&
         groups.map(([state, title]) => (
           <section key={state} class="stack" aria-labelledby={`weekly-${state}`}>
             <h3 id={`weekly-${state}`}>{title}</h3>
-            <TaskRows rows={view.groups[state]} {...actions} />
+            <TaskRows rows={view.groups[state]} {...rowActions} />
           </section>
         ))}
     </section>

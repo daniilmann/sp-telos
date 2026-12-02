@@ -8,9 +8,9 @@ import { LinkForm, LinkLists } from './links/LinkForms';
 import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker';
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
-import { WeeklyTaskOverview } from './weekly/WeeklyTaskOverview';
+import { WeeklyTaskOverview, type WeeklyActions } from './weekly/WeeklyTaskOverview';
 
-interface AppProps {
+interface AppProps extends WeeklyActions {
   readonly editor: GoalEditor;
   readonly view: ReturnType<GoalEditor['view']>;
   readonly measurements: KrValueEditor;
@@ -44,6 +44,9 @@ export function App({
   records,
   links,
   weekly,
+  weeklyStatuses,
+  planWeekly,
+  retryWeekly,
   refresh,
   openTask,
   openSource,
@@ -201,7 +204,10 @@ export function App({
               </ul>
             </section>
           )}
-          <WeeklyTaskOverview view={weekly} {...{ openTask, openSource }} />
+          <WeeklyTaskOverview
+            view={weekly}
+            {...{ openTask, openSource, weeklyStatuses, planWeekly, retryWeekly }}
+          />
           <LinkLists {...{ links, open, openSource, discard }} />
         </div>
       )}

@@ -1,4 +1,15 @@
-import type { WeeklyDraftProbe } from './draft-store';
+export type WeeklyDraftInspection =
+  | { kind: 'absent' }
+  | { kind: 'different' }
+  | { kind: 'matched'; enqueueDelete: () => boolean };
+
+export type WeeklyRemovalOutcome = 'removed' | 'failed';
+
+export type WeeklyDraftProbe = ((
+  signal: AbortSignal,
+  inspected: (draft: WeeklyDraftInspection) => undefined,
+  failed: () => undefined,
+) => undefined) & { queuedRemoval: () => Promise<WeeklyRemovalOutcome> | undefined };
 
 export type WeeklyRemoval = (ownsKey: () => boolean) => Promise<void>;
 
@@ -16,10 +27,20 @@ export function createWeeklyDraftProbe(
   key: string,
   { signal, current, isFree, matches, enqueue }: ProbeOptions,
 ): WeeklyDraftProbe {
-  if (!current()) return () => undefined;
-  return (guard, inspected, failed) => {
-    const active = () => !guard.aborted && current();
-    if (!active()) return undefined;
+  let removal: Promise<WeeklyRemovalOutcome> | undefined;
+  return Object.assign(inspect, {
+    queuedRemoval: () => removal,
+  });
+
+  function inspect(...[guard, inspected, failed]: Parameters<WeeklyDraftProbe>): undefined {
+    function active(): boolean {
+      try {
+        return !signal.aborted && !guard.aborted && current();
+      } catch {
+        return false;
+      }
+    }
+    if (!active() || removal) return;
     if (!isFree()) {
       inspected({ kind: 'different' });
       return;
@@ -36,9 +57,12 @@ export function createWeeklyDraftProbe(
           signal.removeEventListener('abort', cancel);
           guard.removeEventListener('abort', cancel);
         };
+        let settleRemoval: ((outcome: WeeklyRemovalOutcome) => void) | undefined;
         const finish = (event?: Event) => {
           unsubscribe();
-          if (event?.type === 'complete' || stopping === 'skipped') resolve();
+          const completed = event?.type === 'complete';
+          settleRemoval?.(completed ? 'removed' : 'failed');
+          if (completed || stopping === 'skipped') resolve();
           else reject(transaction.error ?? new Error('Weekly draft transaction aborted'));
         };
         function stop(outcome: 'skipped' | 'failed'): void {
@@ -88,6 +112,7 @@ export function createWeeklyDraftProbe(
               throw error;
             }
             queued = true;
+            ({ promise: removal, settle: settleRemoval } = removalCompletion());
             // The host closes its guard as soon as the request is queued.
             unsubscribe();
             return true;
@@ -97,9 +122,17 @@ export function createWeeklyDraftProbe(
         }
       });
       return mutation.catch((error: unknown) => {
-        if (current() && (queued || !guard.aborted)) failed();
+        if (!queued && active()) failed();
         throw error;
       });
     });
-  };
+  }
+}
+
+function removalCompletion() {
+  let settle!: (outcome: WeeklyRemovalOutcome) => void;
+  const promise = new Promise<WeeklyRemovalOutcome>((resolve) => {
+    settle = resolve;
+  });
+  return { promise, settle };
 }
