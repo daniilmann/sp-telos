@@ -21,7 +21,7 @@ import {
   type Attempt,
   type WeeklyDraftStatus,
 } from './weekly-draft-attempts';
-import { draftForAction, type NewCommand } from './weekly-draft-command';
+import { draftForAction, reconcileDraftIntent, type NewCommand } from './weekly-draft-command';
 import {
   canAct,
   canRestoreArchive,
@@ -174,8 +174,13 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
 
       if (!request.ref) {
         if (request.phase === 'coldUnknown') request.phase = 'cold';
-        const reply = await deps.sendIntent({ mode: 'reconcile', intent: request.intent });
+        const reply = await reconcileDraftIntent(deps, request.intent);
         if (!isCurrent()) return;
+        if (reply.state === 'rejected') {
+          request.phase = 'rejected';
+          status(reply);
+          return;
+        }
         if (reply.state === 'unknown') {
           const cold = request.phase === 'cold';
           if (cold) request.phase = 'coldUnknown';
@@ -190,6 +195,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       await poll(request.ref, {
         ...attempt,
         draft: request.draft,
+        keepSupersededDraft: request.intent.kind === 'setPriority',
         ...(request.intent.kind === 'setPriority' && {
           readPriorityToken: async () => readPriorityToken?.(taskId),
         }),

@@ -38,44 +38,46 @@ export async function readWeeklyOverviewDrafts({
   readonly priorityRows: ReadonlySet<string>;
   readonly onPriorityReads: (ids: ReadonlySet<string>) => void;
 }): Promise<boolean> {
-  let list: Awaited<ReturnType<OverviewDrafts['list']>>;
-  try {
-    list = await drafts.list();
-  } catch {
-    if (priorityRows.size === 0) return true;
-    list = { keys: [], failed: true };
-  }
-  if (!isCurrent()) return false;
+  async function readListedDrafts(): Promise<boolean> {
+    let list: Awaited<ReturnType<OverviewDrafts['list']>>;
+    try {
+      list = await drafts.list();
+    } catch {
+      return true;
+    }
+    if (!isCurrent()) return false;
 
-  const keys = new Set(list.keys);
-  if (!list.failed) {
-    for (const id of observed.keys()) {
-      if (!keys.has(weeklyDraftKey(id))) observed.delete(id);
+    const keys = new Set(list.keys);
+    if (!list.failed) {
+      for (const id of observed.keys()) {
+        if (!priorityRows.has(id) && !keys.has(weeklyDraftKey(id))) observed.delete(id);
+      }
     }
-  }
-  const ids = new Set(candidateIds.filter((id) => keys.has(weeklyDraftKey(id))));
-  // If listing failed, still try each writable priority row's own draft key.
-  if (list.failed) {
-    for (const id of priorityRows) ids.add(id);
-  }
-  if (includeDetached) {
-    for (const key of keys) {
-      if (!key.startsWith(weeklyDraftPrefix) || key.length === weeklyDraftPrefix.length) continue;
-      ids.add(key.slice(weeklyDraftPrefix.length));
+    const ids = new Set(candidateIds.filter((id) => keys.has(weeklyDraftKey(id))));
+    if (includeDetached) {
+      for (const key of keys) {
+        if (!key.startsWith(weeklyDraftPrefix) || key.length === weeklyDraftPrefix.length) continue;
+        ids.add(key.slice(weeklyDraftPrefix.length));
+      }
     }
+    const failures = await Promise.all(
+      [...ids]
+        .filter((id) => !priorityRows.has(id))
+        .map((id) => observeDraft(id, drafts, observed, isCurrent)),
+    );
+    return list.failed || failures.includes(true);
   }
-  const pending = new Set([...priorityRows].filter((id) => ids.has(id)));
-  if (pending.size !== priorityRows.size) onPriorityReads(new Set(pending));
-  const failures = await Promise.all(
-    [...ids].map((id) => {
-      const read = observeDraft(id, drafts, observed, isCurrent);
-      if (!pending.has(id)) return read;
-      return read.then((failed) => {
-        pending.delete(id);
-        if (isCurrent()) onPriorityReads(new Set(pending));
-        return failed;
-      });
+
+  // Each writable priority row becomes usable as soon as its own key has been read.
+  const pending = new Set(priorityRows);
+  const failures = await Promise.all([
+    readListedDrafts(),
+    ...[...priorityRows].map(async (id) => {
+      const failed = await observeDraft(id, drafts, observed, isCurrent);
+      pending.delete(id);
+      if (isCurrent()) onPriorityReads(new Set(pending));
+      return failed;
     }),
-  );
-  return list.failed || failures.includes(true);
+  ]);
+  return failures.includes(true);
 }

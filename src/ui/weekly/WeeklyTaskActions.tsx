@@ -103,7 +103,9 @@ function PriorityField({
   const id = `weekly-priority-${row.id}`;
   const intent = row.draft?.fields.intent;
   const canReapply =
-    state === 'unknown' && isManualIntent(intent, row.id) && intent.kind === 'setPriority';
+    (state === 'unknown' || state === 'rejected' || state === 'superseded') &&
+    isManualIntent(intent, row.id) &&
+    intent.kind === 'setPriority';
   const apply = (value: WeeklyPriority) => {
     commands.setPriority(row.id, value, lifecycleToken, priorityToken);
   };

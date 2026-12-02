@@ -1,6 +1,11 @@
 import type { Draft } from '../platform/draft-store';
 import { newId, now } from '../platform/facade';
-import type { WeeklyManualIntent, WeeklyPriority } from '../platform/weekly-task-api';
+import type {
+  WeeklyIntentReply,
+  WeeklyIntentRequest,
+  WeeklyManualIntent,
+  WeeklyPriority,
+} from '../platform/weekly-task-api';
 import { exactWeek, type WeeklyDirectAction, type WeeklyTarget } from './weekly-task-command';
 import {
   parkReturnReason,
@@ -28,6 +33,19 @@ export type NewCommand = { readonly kind: 'new'; readonly target: WeeklyTarget }
       readonly draft: Draft | undefined;
     }
 );
+
+export async function reconcileDraftIntent(
+  sender: { sendIntent(request: WeeklyIntentRequest): Promise<WeeklyIntentReply> },
+  intent: WeeklyManualIntent,
+) {
+  try {
+    return await sender.sendIntent({ mode: 'reconcile', intent });
+  } catch (error) {
+    if (intent.kind === 'setPriority' && error instanceof Error && error.message === 'staleTask')
+      return { state: 'rejected' } as const;
+    throw error;
+  }
+}
 
 function newIntent(taskId: string, action: NewCommand): WeeklyManualIntent {
   const base = {

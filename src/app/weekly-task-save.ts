@@ -22,6 +22,7 @@ export const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
 type SaveAttempt = Attempt & {
   readonly draft: Draft;
+  readonly keepSupersededDraft: boolean;
   readonly readPriorityToken?: () => Promise<string | undefined>;
   readonly returnAssignmentId?: string;
   readonly editedDraft: () => Draft | undefined;
@@ -189,6 +190,7 @@ export function createWeeklyTaskSave({
     if (!isCurrent()) return;
     settled();
     status({ state: 'superseded' });
+    if (attempt.keepSupersededDraft) return;
     try {
       const retention = await retainedDraft(attempt, true);
       if (!retention || !isCurrent()) return;
