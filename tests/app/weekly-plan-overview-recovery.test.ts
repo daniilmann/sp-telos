@@ -155,7 +155,7 @@ it('uses the first new-week click while the old resume is reading the draft', as
     },
   });
   expect(fresh.intent.requestId).toMatch(/\S/);
-  expect(fresh.intent.requestId).not.toBe(stored.fields.intent.requestId);
+  expect(stored.fields.intent).not.toHaveProperty('requestId', fresh.intent.requestId);
   expect((await f.drafts.read(key)).value?.fields.intent).toEqual(fresh.intent);
 });
 
