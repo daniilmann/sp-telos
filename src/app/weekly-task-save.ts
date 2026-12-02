@@ -18,6 +18,7 @@ export const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
 type SaveAttempt = Attempt & {
   readonly draft: Draft;
+  readonly readPriorityToken?: () => Promise<string | undefined>;
   readonly editedDraft: () => Draft | undefined;
   readonly ownsInput: () => boolean;
   readonly settled: () => void;
@@ -92,6 +93,11 @@ export function createWeeklyTaskSave({
       retain: draft.fields.input !== undefined,
     };
     try {
+      // Take the revision before the host rechecks the exact candidate against the live task.
+      const priorityToken = attempt.readPriorityToken
+        ? await attempt.readPriorityToken().catch(() => undefined)
+        : undefined;
+      if (!isCurrent()) return;
       const result = await applyWeeklyTaskSave(candidate, {
         signal,
         isCurrent: () => isCurrent() && !application.applied,
@@ -109,9 +115,13 @@ export function createWeeklyTaskSave({
             application.applied = true;
             settled();
             status(
-              application.retain || !ownsInput()
+              application.retain || !ownsInput() || (attempt.readPriorityToken && !priorityToken)
                 ? { state: 'settled' }
-                : { state: 'saved', savedAt: confirmed.savedAt },
+                : {
+                    state: 'saved',
+                    savedAt: confirmed.savedAt,
+                    ...(priorityToken && { priorityToken }),
+                  },
             );
           }
           return undefined;

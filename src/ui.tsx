@@ -163,6 +163,12 @@ function View() {
         ...host.weekly,
         drafts,
         currentPlan,
+        async readPriorityToken(taskId) {
+          const overview = await host.readWeeklyOverview();
+          if (overview.kind === 'weekly') {
+            return overview.active.tasks.find(({ id }) => id === taskId)?.actionRow?.priorityToken;
+          }
+        },
         sendIntent: host.apply,
         onAccepted: refresh,
         onRemoval: refresh,

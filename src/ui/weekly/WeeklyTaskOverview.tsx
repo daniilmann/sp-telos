@@ -9,6 +9,7 @@ export type { WeeklyActions } from './WeeklyTaskActions';
 interface TaskActions extends WeeklyActions {
   readonly actionsAvailable?: boolean;
   readonly draftsPending?: boolean;
+  readonly priorityDraftsLoading?: ReadonlySet<string> | undefined;
   readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
 }
@@ -116,7 +117,11 @@ function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { reado
         {row.links && <TaskLinks links={row.links} />}
         {row.stale && <p class="text-muted">Данные задачи требуют обновления.</p>}
         {row.draft && <p class="callout callout--warning">Есть локальный недельный черновик.</p>}
-        <WeeklyTaskActions row={row} {...weekly} />
+        <WeeklyTaskActions
+          row={row}
+          {...weekly}
+          priorityLoading={weekly.priorityDraftsLoading?.has(id) ?? false}
+        />
       </div>
     </li>
   );
@@ -144,6 +149,7 @@ export function WeeklyTaskOverview({
     planWeekly,
     actionsAvailable,
     draftsPending: !!view?.draftsPending,
+    priorityDraftsLoading: view?.priorityDraftsLoading,
   };
   return (
     <section class="stack" aria-labelledby="weekly-task-heading">

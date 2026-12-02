@@ -1,6 +1,7 @@
 import { saveMessage } from '../../app/save-status';
 import {
   canAct,
+  isManualIntent,
   isReasonAction,
   isWeeklyPriority,
   weeklyReasonError,
@@ -128,11 +129,15 @@ function PriorityField({
   actionRow,
   commands,
   disabled,
+  loading,
+  state,
 }: {
   readonly row: Row;
   readonly actionRow: Row['actionRow'];
   readonly commands: WeeklyCommands | undefined;
   readonly disabled: boolean;
+  readonly loading: boolean;
+  readonly state: WeeklyDraftStatus['state'] | undefined;
 }) {
   const { priority } = row;
   if (!commands || !canAct(actionRow, 'setPriority') || !actionRow.priorityToken) {
@@ -140,18 +145,24 @@ function PriorityField({
   }
   const { lifecycleToken, priorityToken } = actionRow;
   const id = `weekly-priority-${row.id}`;
+  const intent = row.draft?.fields.intent;
+  const canReapply =
+    state === 'unknown' && isManualIntent(intent, row.id) && intent.kind === 'setPriority';
+  const apply = (value: WeeklyPriority) => {
+    commands.setPriority(row.id, value, lifecycleToken, priorityToken);
+  };
   return (
     <div class="field">
       <label htmlFor={id}>Приоритет</label>
       <select
         id={id}
         value={priority ?? ''}
-        disabled={disabled}
+        disabled={disabled || loading}
         onChange={(event) => {
           const value = event.currentTarget.value;
           const next = value === '' ? null : Number(value);
           if (isWeeklyPriority(next) && next !== (priority ?? null)) {
-            commands.setPriority(row.id, next, lifecycleToken, priorityToken);
+            apply(next);
           }
         }}
       >
@@ -160,6 +171,17 @@ function PriorityField({
         <option value="2">2</option>
         <option value="3">3</option>
       </select>
+      {loading && <p role="status">Загрузка черновика приоритета…</p>}
+      {canReapply && !disabled && !loading && (
+        <button
+          type="button"
+          onClick={() => {
+            apply(priority ?? null);
+          }}
+        >
+          Применить текущий приоритет
+        </button>
+      )}
     </div>
   );
 }
@@ -172,10 +194,12 @@ export function WeeklyTaskActions({
   weeklyCommands,
   actionsAvailable,
   draftsPending,
+  priorityLoading,
 }: WeeklyActions & {
   readonly row: Row;
   readonly actionsAvailable?: boolean;
   readonly draftsPending?: boolean;
+  readonly priorityLoading: boolean;
 }) {
   const { status } = weeklyStatuses.get(row.id) ?? {};
   const state = status?.state;
@@ -200,6 +224,8 @@ export function WeeklyTaskActions({
         actionRow={actionRow}
         commands={weeklyCommands}
         disabled={!mayStart}
+        loading={priorityLoading}
+        state={state}
       />
       {plan && (
         <button
@@ -253,14 +279,25 @@ export function WeeklyTaskActions({
           Повторить
         </button>
       )}
-      {status && <AttemptStatus status={status} />}
+      {status && <AttemptStatus status={status} priorityToken={actionRow?.priorityToken} />}
     </>
   );
 }
 
-function AttemptStatus({ status }: { readonly status: WeeklyDraftStatus }) {
+function AttemptStatus({
+  status,
+  priorityToken,
+}: {
+  readonly status: WeeklyDraftStatus;
+  readonly priorityToken: string | undefined;
+}) {
   const { removalFailed } = status;
-  const message = weeklyStatusMessage(status);
+  const message =
+    status.state === 'saved' &&
+    status.priorityToken !== undefined &&
+    status.priorityToken !== priorityToken
+      ? undefined
+      : weeklyStatusMessage(status);
   return (
     <>
       {message && <p role="status">{message}</p>}

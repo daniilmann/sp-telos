@@ -2,7 +2,7 @@ import type { Task } from '@super-productivity/plugin-api';
 import type { PlanState } from '../core/plan';
 import type { TaskMeta } from '../core/records';
 import type { BaseReferences } from '../platform/base-references';
-import type { Draft, DraftStore } from '../platform/draft-store';
+import type { Draft } from '../platform/draft-store';
 import type {
   WeeklyActionRow,
   WeeklyState,
@@ -10,7 +10,8 @@ import type {
   WeeklyWeek,
 } from '../platform/weekly-task-api';
 import { editorRecordAt, recordAt } from './commands';
-import { weeklyDraftKey, weeklyDraftPrefix, weeklyReasonFromDraft } from './weekly-task-input';
+import { readWeeklyOverviewDrafts, type OverviewDrafts } from './weekly-overview-draft-reads';
+import { weeklyReasonFromDraft } from './weekly-task-input';
 
 type TaskIdentity = Readonly<Pick<Task, 'id'> & Partial<Pick<Task, 'title'>>>;
 const weeklyStates = [
@@ -116,6 +117,7 @@ export interface WeeklyTaskOverviewView {
   readonly readError?: string;
   readonly draftError?: string;
   readonly draftsPending?: true;
+  readonly priorityDraftsLoading?: ReadonlySet<string>;
   readonly detachedReasons?: readonly {
     readonly taskId: string;
     readonly input: NonNullable<ReturnType<typeof weeklyReasonFromDraft>>;
@@ -145,8 +147,6 @@ export function weeklyOverviewTarget(
   )
     return { row: current.actionRow, week: view.week, draft: current.draft };
 }
-
-type OverviewDrafts = Pick<DraftStore, 'list' | 'read'>;
 
 interface OverviewDependencies {
   readonly readOverview: () => Promise<WeeklyOverviewRead>;
@@ -316,63 +316,6 @@ function withWeeklyDrafts(
   return { ...view, groups, ...(detachedReasons.length > 0 && { detachedReasons }) };
 }
 
-async function observeDraft(
-  id: string,
-  drafts: OverviewDrafts,
-  observed: Map<string, Draft>,
-  isCurrent: () => boolean,
-): Promise<boolean> {
-  if (!isCurrent()) return false;
-  try {
-    const { value, failed } = await drafts.read(weeklyDraftKey(id));
-    if (!isCurrent()) return false;
-    if (value) observed.set(id, value);
-    else if (!failed) observed.delete(id);
-    return failed;
-  } catch {
-    return true;
-  }
-}
-
-async function readDrafts(
-  view: WeeklyTaskOverviewView,
-  candidates: WeeklyTaskOverviewView['groups'],
-  drafts: OverviewDrafts,
-  observed: Map<string, Draft>,
-  isCurrent: () => boolean,
-): Promise<boolean> {
-  let list: Awaited<ReturnType<OverviewDrafts['list']>>;
-  try {
-    list = await drafts.list();
-  } catch {
-    return true;
-  }
-  if (!isCurrent()) return false;
-
-  const keys = new Set(list.keys);
-  if (!list.failed) {
-    for (const id of observed.keys()) {
-      if (!keys.has(weeklyDraftKey(id))) observed.delete(id);
-    }
-  }
-  const ids = new Set(
-    Object.values(candidates)
-      .flat()
-      .map(({ id }) => id)
-      .filter((id) => keys.has(weeklyDraftKey(id))),
-  );
-  if (view.activeComplete && view.archiveComplete) {
-    for (const key of keys) {
-      if (!key.startsWith(weeklyDraftPrefix) || key.length === weeklyDraftPrefix.length) continue;
-      ids.add(key.slice(weeklyDraftPrefix.length));
-    }
-  }
-  const failures = await Promise.all(
-    [...ids].map((id) => observeDraft(id, drafts, observed, isCurrent)),
-  );
-  return list.failed || failures.includes(true);
-}
-
 export function createWeeklyTaskOverview({
   readOverview,
   readLinks,
@@ -415,10 +358,40 @@ export function createWeeklyTaskOverview({
 
       // Remember host rows even when their draft reads are still pending.
       candidates = draftCandidates(hostView, candidates);
-      show({ ...withWeeklyDrafts(hostView, candidates, observed), draftsPending: true });
-      if (!isCurrent()) return;
+      const priorityRows = new Set(
+        Object.values(hostView.groups)
+          .flat()
+          .filter(({ actionRow }) => actionRow?.availableActions.includes('setPriority'))
+          .map(({ id }) => id),
+      );
       const refreshedDrafts = new Map(observed);
-      const failed = await readDrafts(hostView, candidates, drafts, refreshedDrafts, isCurrent);
+      const showLoading = (priorityDraftsLoading: ReadonlySet<string>) => {
+        const visibleDrafts = new Map(observed);
+        for (const id of priorityRows) {
+          if (priorityDraftsLoading.has(id)) continue;
+          const draft = refreshedDrafts.get(id);
+          if (draft) visibleDrafts.set(id, draft);
+          else visibleDrafts.delete(id);
+        }
+        show({
+          ...withWeeklyDrafts(hostView, candidates, visibleDrafts),
+          draftsPending: true,
+          ...(priorityDraftsLoading.size > 0 && { priorityDraftsLoading }),
+        });
+      };
+      showLoading(priorityRows);
+      if (!isCurrent()) return;
+      const failed = await readWeeklyOverviewDrafts({
+        candidateIds: Object.values(candidates)
+          .flat()
+          .map(({ id }) => id),
+        includeDetached: Boolean(hostView.activeComplete && hostView.archiveComplete),
+        drafts,
+        observed: refreshedDrafts,
+        isCurrent,
+        priorityRows,
+        onPriorityReads: showLoading,
+      });
       if (!isCurrent()) return;
       observed = refreshedDrafts;
       show({

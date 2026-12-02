@@ -55,6 +55,7 @@ interface Dependencies extends WeeklyDraftSaveMethod {
   readonly onAccepted?: () => void;
   readonly onRemoval?: (taskId: string, outcome: WeeklyRemovalOutcome | 'retired') => void;
   readonly currentPlan?: (taskId: string) => WeeklyTarget | undefined;
+  readonly readPriorityToken?: (taskId: string) => Promise<string | undefined>;
   readonly onInput?: (taskId: string, input: WeeklyReasonInput | undefined) => void;
   readonly onInputWrite?: (taskId: string, saved: boolean) => void;
 }
@@ -163,6 +164,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
     onAccepted,
     onRemoval,
     currentPlan,
+    readPriorityToken,
     onInput = () => undefined,
     onInputWrite = () => undefined,
   } = deps;
@@ -231,6 +233,9 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       await poll(request.ref, {
         ...attempt,
         draft: request.draft,
+        ...(request.intent.kind === 'setPriority' && {
+          readPriorityToken: async () => readPriorityToken?.(taskId),
+        }),
         editedDraft: () => request.editedDraft,
         ownsInput: () => ownsInput(taskId, request),
         settled: () => {
