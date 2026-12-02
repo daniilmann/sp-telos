@@ -12,6 +12,7 @@ import {
   weeklyOverviewTarget,
   type WeeklyTaskOverviewView,
 } from './app/weekly-task-overview';
+import { bindWeeklyArchiveRestore } from './app/weekly-task-restore';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
 import {
@@ -24,7 +25,7 @@ import {
 import { createIframeFacade, send } from './platform/iframe-messaging';
 import { App } from './ui/App';
 import type { WeeklyCommands } from './ui/weekly/WeeklyTaskActions';
-import { useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
+import { bindWeeklyCommands, useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
 
 type RefreshHook =
   | PluginHooks.ANY_TASK_UPDATE
@@ -53,7 +54,7 @@ interface ViewActions {
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly planWeekly?: (taskId: string) => void;
   readonly retryWeekly?: (taskId: string) => void;
-  readonly weeklyCommands?: Pick<WeeklyCommands, 'select' | 'edit' | 'apply' | 'setPriority'>;
+  readonly weeklyCommands?: Omit<WeeklyCommands, 'inputs' | 'inputErrors'>;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -285,23 +286,20 @@ function View() {
         retryWeekly(taskId: string) {
           if (!editorOpen) void weeklyDraft.retry(taskId);
         },
-        weeklyCommands: {
-          select(taskId, kind, token) {
-            const target = currentPlan(taskId, token);
-            if (target) void weeklyDraft.select(target, kind, target.draft);
-          },
-          edit(taskId, input, reason, draft) {
-            if (!editorOpen) void weeklyDraft.editReason(taskId, input, reason, draft);
-          },
-          apply(taskId, input, token, draft) {
-            const target = currentPlan(taskId, token);
-            if (target) void weeklyDraft.applyReason(target, input, draft);
-          },
-          setPriority(taskId, priority, token, priorityToken) {
-            const target = currentPlan(taskId, token);
-            if (target) void weeklyDraft.setPriority(target, priority, priorityToken);
-          },
-        },
+        weeklyCommands: bindWeeklyCommands(
+          weeklyDraft,
+          currentPlan,
+          () => editorOpen,
+          bindWeeklyArchiveRestore(
+            weeklyDraft,
+            host.readWeeklyOverview,
+            () => {
+              if (active && !editorOpen) return latestWeekly;
+            },
+            () => selection,
+            refresh,
+          ),
+        ),
       }),
       open(key) {
         void openCard(key);

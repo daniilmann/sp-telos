@@ -5,6 +5,8 @@ import type { BaseReferences } from '../platform/base-references';
 import type { Draft } from '../platform/draft-store';
 import type {
   WeeklyActionRow,
+  WeeklyRestorePreviewResult,
+  WeeklyReturnFact,
   WeeklyState,
   WeeklyTimeStatus,
   WeeklyWeek,
@@ -25,13 +27,6 @@ const priorities = { low: 1, medium: 2, high: 3 } as const;
 type PriorityName = keyof typeof priorities;
 type Priority = (typeof priorities)[PriorityName];
 
-interface ReturnFact {
-  readonly assignmentId: string;
-  readonly endDate: string;
-  readonly certainty?: 'confirmed' | 'provisional';
-  readonly reason?: string;
-}
-
 interface TransitionReason {
   readonly transitionId: string;
   readonly reason: string;
@@ -46,7 +41,7 @@ export interface OverviewTaskProperties extends TaskIdentity {
 interface WeeklyTask extends OverviewTaskProperties {
   readonly state: WeeklyState;
   readonly actionRow?: WeeklyActionRow;
-  readonly lastReturn?: ReturnFact;
+  readonly lastReturn?: WeeklyReturnFact;
   readonly cancellation?: TransitionReason;
   readonly lastAdjustment?: TransitionReason;
 }
@@ -67,6 +62,7 @@ export type WeeklyOverviewRead =
       readonly archive: WeeklyTaskSet;
       readonly week?: OverviewWeek;
       readonly readOnlyReason?: string;
+      readonly restorePreview?: WeeklyRestorePreviewResult;
     }
   | {
       readonly kind: 'legacy';
@@ -97,7 +93,7 @@ interface OverviewRow extends TaskIdentity {
   readonly deadline?: string;
   readonly deadlineAt?: number;
   readonly priority?: Priority;
-  readonly lastReturn?: ReturnFact;
+  readonly lastReturn?: WeeklyReturnFact;
   readonly cancellation?: TransitionReason;
   readonly cancellationUnknown?: true;
   readonly lastAdjustment?: TransitionReason;

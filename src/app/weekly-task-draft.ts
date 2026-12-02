@@ -24,6 +24,7 @@ import {
 } from './weekly-draft-attempts';
 import {
   canAct,
+  canRestoreArchive,
   commandAvailability,
   exactWeek,
   isManualIntent,
@@ -124,7 +125,11 @@ function newIntent(taskId: string, action: NewCommand): WeeklyManualIntent {
     return { ...base, kind: 'setPriority', priority, expectedPriorityToken };
   }
   if (action.input) return { ...base, kind: action.input.kind, reason: action.input.reason };
-  return { ...base, kind: action.command };
+  if (action.command === 'reopen') {
+    const { restoreToken } = action.target;
+    return { ...base, kind: 'reopen', ...(restoreToken && { restoreToken }) };
+  }
+  return { ...base, kind: 'close' };
 }
 
 function draftForAction(taskId: string, action: NewCommand, value: Draft | undefined) {
@@ -202,7 +207,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       if (!request || !isCurrent() || request.phase === 'changed') return;
       if (request.phase === 'waiting') {
         const selected = action.kind === 'new' ? action.target : undefined;
-        const current = currentPlan ? currentPlan(taskId) : selected;
+        const current = selected?.restoreToken || !currentPlan ? selected : currentPlan(taskId);
         const availability = !ownsInput(taskId, request)
           ? 'changed'
           : commandAvailability(request.intent, current);
@@ -368,12 +373,16 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
         : Promise.resolve();
     },
     select(target: WeeklyTarget, kind: WeeklyDirectAction | WeeklyReasonAction, draft?: Draft) {
-      if (closed || !canAct(target.row, kind)) return;
+      const { row, restoreToken } = target;
+      const restore = kind === 'reopen' && Boolean(restoreToken);
+      if (closed || !(restore ? canRestoreArchive(row) : canAct(row, kind))) return;
       if (isReasonAction(kind)) {
-        inputs.open(target.row.taskId, kind, target.row.lifecycleToken, draft);
+        inputs.open(row.taskId, kind, row.lifecycleToken, draft);
         return;
       }
-      return run(target.row.taskId, { kind: 'new', command: kind, target });
+      return run(row.taskId, { kind: 'new', command: kind, target }).then(() => {
+        if (restore && intents.get(row.taskId)?.phase === 'rejected') return 'rejected' as const;
+      });
     },
     setPriority(target: WeeklyTarget, priority: WeeklyPriority, expectedPriorityToken: string) {
       if (!canAct(target.row, 'setPriority') || target.row.priorityToken !== expectedPriorityToken)

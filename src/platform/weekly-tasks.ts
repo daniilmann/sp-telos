@@ -7,6 +7,9 @@ import type {
 import type {
   WeeklyActionRow,
   WeeklyIntentMethods,
+  WeeklyOverviewQuery,
+  WeeklyRestorePreviewResult,
+  WeeklyReturnFact,
   WeeklyWriteAvailability,
 } from './weekly-task-api';
 
@@ -20,24 +23,22 @@ interface WeeklyTaskOverview {
   readonly timeStatus: OverviewWeek['timeStatus'];
   readonly completeness: Readonly<Record<'active' | 'young' | 'old', boolean>>;
   readonly writeAvailability: WeeklyWriteAvailability;
+  readonly restorePreview?: WeeklyRestorePreviewResult;
   readonly rows: readonly (WeeklyActionRow & {
     readonly deadlineDay: string | null;
     readonly deadlineWithTime: number | null;
     readonly priority: 1 | 2 | 3 | null;
     readonly cancellation: { readonly transitionId: string; readonly reason: string } | null;
-    readonly lastReturn: {
-      readonly assignmentId: string;
-      readonly endDate: string;
-      readonly certainty: 'confirmed' | 'provisional';
-      readonly reason?: string;
-    } | null;
+    readonly lastReturn: WeeklyReturnFact | null;
     readonly lastAdjustment: { readonly transitionId: string; readonly reason: string } | null;
   })[];
 }
 
 const readOnlyReason = 'Недельный обзор доступен только для чтения.';
 
-type WeeklyOverviewMethod = { getWeeklyTaskOverview(): Promise<WeeklyTaskOverview> };
+type WeeklyOverviewMethod = {
+  getWeeklyTaskOverview(query?: WeeklyOverviewQuery): Promise<WeeklyTaskOverview>;
+};
 
 export function bindWeeklyIntentMethods(api: TaskReader): WeeklyIntentMethods | undefined {
   const methods: TaskReader & Partial<WeeklyIntentMethods & WeeklyOverviewMethod> = api;
@@ -113,16 +114,19 @@ function adaptOverview(overview: WeeklyTaskOverview, canWrite: boolean): WeeklyO
         .map((row) => weeklyTask(row, writable)),
     },
     ...(!writable && { readOnlyReason }),
+    ...(overview.restorePreview && { restorePreview: overview.restorePreview }),
   };
 }
 
 export function bindWeeklyTaskReader(
   api: TaskReader,
   canWrite = false,
-): () => Promise<WeeklyOverviewRead> {
+): (query?: WeeklyOverviewQuery) => Promise<WeeklyOverviewRead> {
   if ('getWeeklyTaskOverview' in api && typeof api.getWeeklyTaskOverview === 'function') {
-    const read = (api.getWeeklyTaskOverview as () => Promise<WeeklyTaskOverview>).bind(api);
-    return async () => adaptOverview(await read(), canWrite);
+    const read = (api.getWeeklyTaskOverview as WeeklyOverviewMethod['getWeeklyTaskOverview']).bind(
+      api,
+    );
+    return async (query) => adaptOverview(await (query ? read(query) : read()), canWrite);
   }
 
   return async () => {

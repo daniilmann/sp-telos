@@ -1,4 +1,4 @@
-// Structural subset of the weekly API at fork 480e98f. The pinned .6 package predates it.
+// Structural subset of the weekly API. The pinned .6 package predates it.
 import type { WeeklyDraftProbe } from './draft-store';
 
 export type WeeklyState = 'backlog' | 'planned' | 'closed' | 'cancelled';
@@ -35,24 +35,57 @@ type WeeklyPriorityIntent = WeeklyCommandBase & {
   readonly priority: WeeklyPriority;
   readonly expectedPriorityToken: string;
 };
+type WeeklyRestoreIntent = WeeklyCommandBase & {
+  readonly kind: 'reopen';
+  readonly restoreToken: string;
+};
 export type WeeklyManualIntent =
   | WeeklyPlanIntent
   | WeeklyReasonIntent
   | WeeklyPriorityIntent
   | (WeeklyCommandBase & { readonly kind: 'close' })
-  | (WeeklyCommandBase & { readonly kind: 'reopen'; readonly restoreToken?: never });
+  | (WeeklyCommandBase & { readonly kind: 'reopen'; readonly restoreToken?: never })
+  | WeeklyRestoreIntent;
 
 type WeeklyCommand =
   | WeeklyManualIntent
-  | (WeeklyCommandBase &
-      (
-        | { readonly kind: 'reopen'; readonly restoreToken: string }
-        | {
-            readonly kind: 'setReturnReason';
-            readonly assignmentId: string;
-            readonly reason: string;
-          }
-      ));
+  | (WeeklyCommandBase & {
+      readonly kind: 'setReturnReason';
+      readonly assignmentId: string;
+      readonly reason: string;
+    });
+
+export interface WeeklyOverviewQuery {
+  readonly restoreTaskId: string;
+}
+
+export interface WeeklyReturnFact {
+  readonly assignmentId: string;
+  readonly endDate: string;
+  readonly certainty?: 'confirmed' | 'provisional';
+  readonly reason?: string;
+}
+
+export interface WeeklyRestoreParticipant {
+  readonly taskId: string;
+  readonly parentId: string | null;
+  readonly state: WeeklyState;
+  readonly lastReturn: WeeklyReturnFact | null;
+  readonly active: 'set' | 'keep';
+  readonly young: 'remove' | 'keep';
+  readonly old: 'remove' | 'keep';
+}
+
+export interface WeeklyRestorePreview {
+  readonly rootId: string;
+  readonly token: string;
+  readonly participantIds: readonly string[];
+  readonly participants: readonly WeeklyRestoreParticipant[];
+}
+
+export type WeeklyRestorePreviewResult =
+  | { readonly ok: true; readonly value: WeeklyRestorePreview }
+  | { readonly ok: false; readonly error: string };
 
 export interface WeeklyIntentRequest<Intent extends WeeklyCommand = WeeklyCommand> {
   readonly mode: 'submit' | 'reconcile';

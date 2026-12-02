@@ -15,7 +15,10 @@ export type WeeklyManualAction = WeeklyManualIntent['kind'];
 export interface WeeklyTarget {
   readonly row: WeeklyActionRow;
   readonly week: WeeklyWeek;
+  readonly restoreToken?: string;
 }
+
+export type WeeklyRestoreTarget = WeeklyTarget & { readonly restoreToken: string };
 
 const sourceStates: Readonly<Record<WeeklyManualAction, readonly WeeklyState[]>> = {
   plan: ['backlog'],
@@ -36,6 +39,16 @@ export function canAct(
     row.writeAvailability.available &&
     sourceStates[kind].includes(row.state) &&
     row.availableActions.includes(kind),
+  );
+}
+
+export function canRestoreArchive(row: WeeklyActionRow | undefined): row is WeeklyActionRow {
+  return Boolean(
+    row?.source === 'archive' &&
+    row.lifecycleToken &&
+    row.writeAvailability.available &&
+    sourceStates.reopen.includes(row.state) &&
+    row.availableActions.includes('reopen'),
   );
 }
 
@@ -90,7 +103,10 @@ export function isManualIntent(intent: unknown, taskId: string): intent is Weekl
     case 'close':
       return true;
     case 'reopen':
-      return !('restoreToken' in intent);
+      return (
+        !('restoreToken' in intent) ||
+        (typeof intent.restoreToken === 'string' && intent.restoreToken.length > 0)
+      );
     case 'cancel':
     case 'unplan':
       return typeof intent.reason === 'string' && !weeklyReasonError(intent.reason);
@@ -105,10 +121,15 @@ export function isManualIntent(intent: unknown, taskId: string): intent is Weekl
   }
 }
 
-export function sameTarget(intent: WeeklyManualIntent, { row, week }: WeeklyTarget): boolean {
+export function sameTarget(
+  intent: WeeklyManualIntent,
+  { row, week, restoreToken }: WeeklyTarget,
+): boolean {
+  const intentRestoreToken = intent.kind === 'reopen' ? intent.restoreToken : undefined;
   return (
     row.taskId === intent.taskId &&
-    row.source === 'active' &&
+    row.source === (intentRestoreToken ? 'archive' : 'active') &&
+    intentRestoreToken === restoreToken &&
     sourceStates[intent.kind].includes(row.state) &&
     row.lifecycleToken === intent.expectedToken &&
     (intent.kind !== 'setPriority' || row.priorityToken === intent.expectedPriorityToken) &&
@@ -125,5 +146,8 @@ export function commandAvailability(intent: WeeklyManualIntent, target: WeeklyTa
   )
     return 'waiting';
   if (!sameTarget(intent, target)) return 'changed';
-  return canAct(target.row, intent.kind) ? 'ready' : 'waiting';
+  const available = target.restoreToken
+    ? canRestoreArchive(target.row)
+    : canAct(target.row, intent.kind);
+  return available ? 'ready' : 'waiting';
 }

@@ -1,6 +1,35 @@
 import { useMemo, useState } from 'preact/hooks';
-import type { WeeklyDraftStatus } from '../../app/weekly-task-draft';
+import type { createWeeklyTaskDraft, WeeklyDraftStatus } from '../../app/weekly-task-draft';
 import type { WeeklyReasonInput } from '../../app/weekly-task-input';
+import type { weeklyOverviewTarget } from '../../app/weekly-task-overview';
+import type { WeeklyArchiveRestoreCommands } from './WeeklyArchiveRestore';
+import type { WeeklyCommands } from './WeeklyTaskActions';
+
+export function bindWeeklyCommands(
+  draft: ReturnType<typeof createWeeklyTaskDraft>,
+  currentTarget: (taskId: string, token: string) => ReturnType<typeof weeklyOverviewTarget>,
+  isEditorOpen: () => boolean,
+  archive: WeeklyArchiveRestoreCommands,
+): Omit<WeeklyCommands, 'inputs' | 'inputErrors'> {
+  return {
+    ...archive,
+    select(taskId, kind, token) {
+      const target = currentTarget(taskId, token);
+      if (target) void draft.select(target, kind, target.draft);
+    },
+    edit(taskId, input, reason, stored) {
+      if (!isEditorOpen()) void draft.editReason(taskId, input, reason, stored);
+    },
+    apply(taskId, input, token, stored) {
+      const target = currentTarget(taskId, token);
+      if (target) void draft.applyReason(target, input, stored);
+    },
+    setPriority(taskId, priority, token, priorityToken) {
+      const target = currentTarget(taskId, token);
+      if (target) void draft.setPriority(target, priority, priorityToken);
+    },
+  };
+}
 
 export function useWeeklyTaskState() {
   const [statuses, setStatuses] = useState<

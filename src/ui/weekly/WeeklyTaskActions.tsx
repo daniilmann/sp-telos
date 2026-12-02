@@ -12,11 +12,12 @@ import {
 import { offersWeeklyAction, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
 import { weeklyReasonFromDraft, type WeeklyReasonInput } from '../../app/weekly-task-input';
 import type { WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
+import { WeeklyArchiveRestore, type WeeklyArchiveRestoreCommands } from './WeeklyArchiveRestore';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 type Action = WeeklyDirectAction | WeeklyReasonAction;
 
-export interface WeeklyCommands {
+export interface WeeklyCommands extends WeeklyArchiveRestoreCommands {
   readonly inputs: ReadonlyMap<string, WeeklyReasonInput | undefined>;
   readonly inputErrors: ReadonlySet<string>;
   select(taskId: string, kind: Action, token: string): void;
@@ -256,6 +257,7 @@ export function WeeklyTaskActions({
               </button>
             ),
         )}
+      <WeeklyArchiveRestore row={actionRow} commands={weeklyCommands} mayStart={mayStart} />
       {weeklyCommands && input && (
         <ReasonForm
           taskId={row.id}
