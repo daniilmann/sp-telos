@@ -29,6 +29,7 @@ const preact = vi.hoisted(() => {
   let cursor = 0;
   let effect: (() => (() => void) | undefined) | undefined;
   const state: unknown[] = [];
+  const memo = new Map<number, { dependencies: readonly unknown[] | undefined; value: unknown }>();
   return {
     mount: vi.fn<(root: Node) => void>(),
     hooks: {
@@ -49,6 +50,22 @@ const preact = vi.hoisted(() => {
       useEffect(callback: () => (() => void) | undefined) {
         effect ??= callback;
       },
+      useMemo(factory: () => unknown, dependencies: readonly unknown[] | undefined) {
+        const index = cursor++;
+        const cached = memo.get(index);
+        const previous = cached?.dependencies;
+        if (
+          previous &&
+          dependencies &&
+          previous.length === dependencies.length &&
+          dependencies.every((dependency, i) => Object.is(dependency, previous[i]))
+        )
+          return cached.value;
+
+        const value = factory();
+        memo.set(index, { dependencies, value });
+        return value;
+      },
     },
     render() {
       cursor = 0;
@@ -58,6 +75,7 @@ const preact = vi.hoisted(() => {
     runEffect: () => effect?.(),
     reset() {
       state.length = 0;
+      memo.clear();
       effect = undefined;
       this.mount.mockClear();
     },
@@ -142,11 +160,10 @@ async function fixture(
   }
   host.api.getAppState.mockResolvedValue(baseAppState({}, { team: baseTag('team', 'Old sphere') }));
   vi.stubGlobal('indexedDB', database.factory);
-  vi.stubGlobal('document', { getElementById: () => ({}) });
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { getElementById: () => ({}) }));
 
   type Request = { messageId: string; message: CompatibilityQuery | Command };
-  type Reply = { source: object; data: { type: string; messageId: string; result: unknown } };
-  let listener: ((event: Reply) => void) | undefined;
+  const iframe = new EventTarget();
   let nextReply:
     | { received: ReturnType<typeof createDeferred>; release: ReturnType<typeof createDeferred> }
     | undefined;
@@ -157,19 +174,12 @@ async function fixture(
       void host.deliver(message).then(async (result) => {
         barrier?.received.resolve();
         await barrier?.release.promise;
-        listener?.({
-          source: windowParent,
-          data: { type: 'PLUGIN_MESSAGE_RESPONSE', messageId, result },
-        });
+        const data = { type: 'PLUGIN_MESSAGE_RESPONSE', messageId, result };
+        iframe.dispatchEvent(Object.assign(new Event('message'), { source: windowParent, data }));
       });
     }),
   };
-  vi.stubGlobal('window', {
-    parent: windowParent,
-    addEventListener: (_event: string, callback: typeof listener) => {
-      listener = callback;
-    },
-  });
+  vi.stubGlobal('window', Object.assign(iframe, { parent: windowParent }));
   beforeView?.(host);
   await import('../../src/ui');
   preact.render();
