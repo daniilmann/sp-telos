@@ -3,12 +3,13 @@ import type {
   WeeklyActionRow,
   WeeklyDirectAction,
   WeeklyManualIntent,
+  WeeklyPriority,
   WeeklyReasonAction,
   WeeklyState,
   WeeklyWeek,
 } from '../platform/weekly-task-api';
 
-export type { WeeklyDirectAction, WeeklyReasonAction };
+export type { WeeklyDirectAction, WeeklyPriority, WeeklyReasonAction };
 export type WeeklyManualAction = WeeklyManualIntent['kind'];
 
 export interface WeeklyTarget {
@@ -22,6 +23,7 @@ const sourceStates: Readonly<Record<WeeklyManualAction, readonly WeeklyState[]>>
   reopen: ['closed', 'cancelled'],
   unplan: ['planned'],
   cancel: ['backlog', 'planned'],
+  setPriority: ['backlog', 'planned', 'closed', 'cancelled'],
 };
 
 export function canAct(
@@ -39,6 +41,10 @@ export function canAct(
 
 export function isReasonAction(kind: unknown): kind is WeeklyReasonAction {
   return kind === 'unplan' || kind === 'cancel';
+}
+
+export function isWeeklyPriority(value: unknown): value is WeeklyPriority {
+  return value === null || value === 1 || value === 2 || value === 3;
 }
 
 const maxReasonBytes = 4096;
@@ -88,6 +94,12 @@ export function isManualIntent(intent: unknown, taskId: string): intent is Weekl
     case 'cancel':
     case 'unplan':
       return typeof intent.reason === 'string' && !weeklyReasonError(intent.reason);
+    case 'setPriority':
+      return (
+        isWeeklyPriority(intent.priority) &&
+        typeof intent.expectedPriorityToken === 'string' &&
+        intent.expectedPriorityToken.length > 0
+      );
     default:
       return false;
   }
@@ -99,6 +111,7 @@ export function sameTarget(intent: WeeklyManualIntent, { row, week }: WeeklyTarg
     row.source === 'active' &&
     sourceStates[intent.kind].includes(row.state) &&
     row.lifecycleToken === intent.expectedToken &&
+    (intent.kind !== 'setPriority' || row.priorityToken === intent.expectedPriorityToken) &&
     (intent.kind !== 'plan' || canonicalJson(exactWeek(week)) === canonicalJson(intent.week))
   );
 }

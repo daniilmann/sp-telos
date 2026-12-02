@@ -2,8 +2,10 @@ import { saveMessage } from '../../app/save-status';
 import {
   canAct,
   isReasonAction,
+  isWeeklyPriority,
   weeklyReasonError,
   type WeeklyDirectAction,
+  type WeeklyPriority,
   type WeeklyReasonAction,
 } from '../../app/weekly-task-command';
 import { offersWeeklyAction, type WeeklyDraftStatus } from '../../app/weekly-task-draft';
@@ -19,6 +21,7 @@ export interface WeeklyCommands {
   select(taskId: string, kind: Action, token: string): void;
   edit(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Row['draft']): void;
   apply(taskId: string, input: WeeklyReasonInput, token: string, draft?: Row['draft']): void;
+  setPriority(taskId: string, priority: WeeklyPriority, token: string, priorityToken: string): void;
 }
 
 export interface WeeklyActions {
@@ -120,6 +123,47 @@ function offersReasonApplication(
   );
 }
 
+function PriorityField({
+  row,
+  actionRow,
+  commands,
+  disabled,
+}: {
+  readonly row: Row;
+  readonly actionRow: Row['actionRow'];
+  readonly commands: WeeklyCommands | undefined;
+  readonly disabled: boolean;
+}) {
+  const { priority } = row;
+  if (!commands || !canAct(actionRow, 'setPriority') || !actionRow.priorityToken) {
+    return priority === undefined ? null : <p>Приоритет: {priority}</p>;
+  }
+  const { lifecycleToken, priorityToken } = actionRow;
+  const id = `weekly-priority-${row.id}`;
+  return (
+    <div class="field">
+      <label htmlFor={id}>Приоритет</label>
+      <select
+        id={id}
+        value={priority ?? ''}
+        disabled={disabled}
+        onChange={(event) => {
+          const value = event.currentTarget.value;
+          const next = value === '' ? null : Number(value);
+          if (isWeeklyPriority(next) && next !== (priority ?? null)) {
+            commands.setPriority(row.id, next, lifecycleToken, priorityToken);
+          }
+        }}
+      >
+        <option value="">Без приоритета</option>
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+      </select>
+    </div>
+  );
+}
+
 export function WeeklyTaskActions({
   row,
   weeklyStatuses,
@@ -151,6 +195,12 @@ export function WeeklyTaskActions({
     : weeklyReasonFromDraft(row.draft);
   return (
     <>
+      <PriorityField
+        row={row}
+        actionRow={actionRow}
+        commands={weeklyCommands}
+        disabled={!mayStart}
+      />
       {plan && (
         <button
           type="button"

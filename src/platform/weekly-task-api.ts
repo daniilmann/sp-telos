@@ -30,9 +30,15 @@ export type WeeklyReasonIntent = WeeklyCommandBase & {
   readonly kind: WeeklyReasonAction;
   readonly reason: string;
 };
+type WeeklyPriorityIntent = WeeklyCommandBase & {
+  readonly kind: 'setPriority';
+  readonly priority: WeeklyPriority;
+  readonly expectedPriorityToken: string;
+};
 export type WeeklyManualIntent =
   | WeeklyPlanIntent
   | WeeklyReasonIntent
+  | WeeklyPriorityIntent
   | (WeeklyCommandBase & { readonly kind: 'close' })
   | (WeeklyCommandBase & { readonly kind: 'reopen'; readonly restoreToken?: never });
 
@@ -45,11 +51,6 @@ type WeeklyCommand =
             readonly kind: 'setReturnReason';
             readonly assignmentId: string;
             readonly reason: string;
-          }
-        | {
-            readonly kind: 'setPriority';
-            readonly priority: WeeklyPriority;
-            readonly expectedPriorityToken: string;
           }
       ));
 
@@ -89,6 +90,7 @@ export interface WeeklyActionRow {
   readonly source: 'active' | 'archive';
   readonly state: WeeklyState;
   readonly lifecycleToken: string;
+  readonly priorityToken?: string;
   readonly writeAvailability: WeeklyWriteAvailability;
   readonly availableActions: readonly WeeklyCommand['kind'][];
 }

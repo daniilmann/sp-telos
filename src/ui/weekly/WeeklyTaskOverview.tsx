@@ -65,7 +65,7 @@ function TaskLinks({ links }: { readonly links: NonNullable<Row['links']> }) {
 }
 
 function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { readonly row: Row }) {
-  const { id, title, archived, deadline, deadlineAt, priority, lastReturn, cancellation } = row;
+  const { id, title, archived, deadline, deadlineAt, lastReturn, cancellation } = row;
   return (
     <li class="list-item">
       <div class="stack">
@@ -99,7 +99,6 @@ function TaskRow({ row, openTask, openSource, ...weekly }: TaskActions & { reado
             Срок: <Deadline {...{ day: deadline, at: deadlineAt }} />
           </p>
         )}
-        {priority !== undefined && <p>Приоритет: {priority}</p>}
         {lastReturn && (
           <p>
             Возврат: <time dateTime={lastReturn.endDate}>{lastReturn.endDate}</time>

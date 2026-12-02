@@ -53,7 +53,7 @@ interface ViewActions {
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly planWeekly?: (taskId: string) => void;
   readonly retryWeekly?: (taskId: string) => void;
-  readonly weeklyCommands?: Pick<WeeklyCommands, 'select' | 'edit' | 'apply'>;
+  readonly weeklyCommands?: Pick<WeeklyCommands, 'select' | 'edit' | 'apply' | 'setPriority'>;
 }
 
 const emptyLinks: LinkedReferences = {
@@ -290,6 +290,10 @@ function View() {
           apply(taskId, input, token, draft) {
             const target = currentPlan(taskId, token);
             if (target) void weeklyDraft.applyReason(target, input, draft);
+          },
+          setPriority(taskId, priority, token, priorityToken) {
+            const target = currentPlan(taskId, token);
+            if (target) void weeklyDraft.setPriority(target, priority, priorityToken);
           },
         },
       }),

@@ -13,6 +13,7 @@ import type {
   WeeklyIntentReply,
   WeeklyIntentRequest,
   WeeklyManualIntent,
+  WeeklyPriority,
   WeeklyTaskSaveState,
   WeeklyWeek,
 } from '../platform/weekly-task-api';
@@ -73,6 +74,13 @@ type NewCommand = { readonly kind: 'new'; readonly target: WeeklyTarget } & (
       readonly draft?: never;
     }
   | {
+      readonly command: 'setPriority';
+      readonly priority: WeeklyPriority;
+      readonly expectedPriorityToken: string;
+      readonly input?: never;
+      readonly draft?: never;
+    }
+  | {
       readonly command: WeeklyReasonAction;
       readonly input: WeeklyReasonInput;
       readonly draft: Draft | undefined;
@@ -80,8 +88,9 @@ type NewCommand = { readonly kind: 'new'; readonly target: WeeklyTarget } & (
 );
 type Action = NewCommand | { readonly kind: 'resume' | 'retry' };
 
-function canReplace(request: DraftIntent, { target, command, input }: NewCommand): boolean {
+function canReplace(request: DraftIntent, action: NewCommand): boolean {
   const { phase, intent } = request;
+  const { target, command, input } = action;
   return (
     phase === 'changed' ||
     phase === 'coldUnknown' ||
@@ -93,6 +102,9 @@ function canReplace(request: DraftIntent, { target, command, input }: NewCommand
     (phase === 'waiting' &&
       (intent.kind !== command ||
         !sameTarget(intent, target) ||
+        (command === 'setPriority' &&
+          intent.kind === command &&
+          intent.priority !== action.priority) ||
         (input !== undefined && !sameWeeklyInput(input, weeklyReasonFromDraft(request.draft)))))
   );
 }
@@ -106,6 +118,10 @@ function newIntent(taskId: string, action: NewCommand): WeeklyManualIntent {
   } as const;
   if (action.command === 'plan')
     return { ...base, kind: 'plan', week: exactWeek(action.target.week) };
+  if (action.command === 'setPriority') {
+    const { priority, expectedPriorityToken } = action;
+    return { ...base, kind: 'setPriority', priority, expectedPriorityToken };
+  }
   if (action.input) return { ...base, kind: action.input.kind, reason: action.input.reason };
   return { ...base, kind: action.command };
 }
@@ -353,6 +369,17 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
         return;
       }
       return run(target.row.taskId, { kind: 'new', command: kind, target });
+    },
+    setPriority(target: WeeklyTarget, priority: WeeklyPriority, expectedPriorityToken: string) {
+      if (!canAct(target.row, 'setPriority') || target.row.priorityToken !== expectedPriorityToken)
+        return;
+      return run(target.row.taskId, {
+        kind: 'new',
+        command: 'setPriority',
+        target,
+        priority,
+        expectedPriorityToken,
+      });
     },
     editReason(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Draft) {
       if (!closed) return inputs.edit(taskId, input, reason, draft);
