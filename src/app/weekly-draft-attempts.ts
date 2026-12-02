@@ -5,7 +5,16 @@ type Status =
       readonly checking?: true;
       readonly retryOnly?: true;
     }
-  | { readonly state: 'pending' | 'retry' | 'superseded' | 'changed' | 'waiting' | 'rejected' }
+  | {
+      readonly state:
+        | 'pending'
+        | 'retry'
+        | 'superseded'
+        | 'changed'
+        | 'waiting'
+        | 'rejected'
+        | 'settled';
+    }
   | { readonly state: 'saved'; readonly savedAt: number };
 
 export type WeeklyDraftStatus = {
@@ -41,6 +50,7 @@ export function offersWeeklyAction(status: Status | undefined, hasDraft: boolean
     case 'rejected':
     case 'saved':
     case 'superseded':
+    case 'settled':
       return true;
     case 'unknown':
       return !status.checking && !status.draftError && !status.retryOnly;

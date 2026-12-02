@@ -1,3 +1,4 @@
+import { canonicalJson } from '../core/records';
 import { now } from '../platform/facade';
 import type {
   Draft,
@@ -12,7 +13,7 @@ import type {
   WeeklyTaskSaveState,
 } from '../platform/weekly-task-api';
 import type { Attempt } from './weekly-draft-attempts';
-import { weeklyDraftKey } from './weekly-task-input';
+import { type createWeeklyDraftWrites, weeklyDraftKey } from './weekly-task-input';
 
 export const retryOnly = { state: 'unknown', retryOnly: true } as const;
 
@@ -20,15 +21,28 @@ type SaveAttempt = Attempt & {
   readonly draft: Draft;
   readonly ownsInput: () => boolean;
   readonly settled: () => void;
+  readonly rebaseInput: (before: Draft, after: Draft) => void;
+  readonly retired: () => void;
   readonly removalOutcome: (outcome: WeeklyRemovalOutcome) => void;
 };
 
 interface Dependencies extends WeeklyDraftSaveMethod {
   readonly drafts: WeeklyDraftStore;
   readonly readSaveState: (ref: AcceptedRef['ref']) => Promise<WeeklyTaskSaveState>;
+  readonly writeDraft: ReturnType<typeof createWeeklyDraftWrites>;
 }
 
-export function createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSave }: Dependencies) {
+interface RetainedInput {
+  readonly before: Draft;
+  readonly after: Draft;
+}
+
+export function createWeeklyTaskSave({
+  drafts,
+  readSaveState,
+  applyWeeklyTaskSave,
+  writeDraft,
+}: Dependencies) {
   // The host exposes one candidate slot per document. Hold it only through application.
   let tail = Promise.resolve();
   function withCandidate<T>(work: () => Promise<T>): Promise<T> {
@@ -40,63 +54,146 @@ export function createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSav
     return next;
   }
 
+  async function retainedInput(attempt: SaveAttempt): Promise<RetainedInput | undefined> {
+    const { taskId, draft } = attempt;
+    if (draft.fields.inputId === undefined && draft.fields.input === undefined) return;
+    const { failed, value } = await writeDraft(taskId, () => drafts.read(weeklyDraftKey(taskId)));
+    if (failed) throw new Error('Cannot read the weekly reason');
+    if (
+      !value ||
+      value.fields.input === undefined ||
+      canonicalJson(value.fields.intent) !== canonicalJson(draft.fields.intent)
+    )
+      return;
+    const fields = { ...value.fields };
+    delete fields.intent;
+    delete fields.inputId;
+    delete fields.inputRevision;
+    return { before: value, after: { ...value, fields } };
+  }
+
+  function prepareRetirement(
+    attempt: SaveAttempt,
+    guard: AbortSignal,
+    { before, after }: RetainedInput,
+  ) {
+    return drafts.prepareWeeklyRemoval(
+      weeklyDraftKey(attempt.taskId),
+      before,
+      attempt.isCurrent,
+      guard,
+      {
+        value: after,
+        signal: attempt.signal,
+        committed: () => {
+          attempt.rebaseInput(before, after);
+        },
+      },
+    );
+  }
+
   async function applyCandidate(candidate: WeeklySaveCandidate, attempt: SaveAttempt) {
     const { taskId, draft, signal, isCurrent, status, ownsInput, settled, removalOutcome } =
       attempt;
-    const current = () => isCurrent() && ownsInput();
-    const application: { applied: boolean; probe?: WeeklyDraftProbe } = { applied: false };
+    const application: { applied: boolean; probe?: WeeklyDraftProbe; retain: boolean } = {
+      applied: false,
+      retain: draft.fields.input !== undefined,
+    };
     try {
       const result = await applyWeeklyTaskSave(candidate, {
         signal,
-        isCurrent: () => current() && !application.applied,
+        isCurrent: () => isCurrent() && !application.applied,
         async prepare(guard) {
-          if (
-            !current() ||
-            guard.aborted ||
-            application.applied ||
-            draft.fields.input !== undefined
-          ) {
-            return null;
+          const active = () => isCurrent() && !guard.aborted && !application.applied;
+          if (!active()) return null;
+          const retention = await retainedInput(attempt);
+          if (!active()) return null;
+          if (retention) {
+            application.retain = true;
+            application.probe = await prepareRetirement(attempt, guard, retention);
+          } else {
+            application.probe = await drafts.prepareWeeklyRemoval(
+              weeklyDraftKey(taskId),
+              draft,
+              isCurrent,
+              guard,
+            );
           }
-          application.probe = await drafts.prepareWeeklyRemoval(
-            weeklyDraftKey(taskId),
-            draft,
-            current,
-            guard,
-          );
           return application.probe;
         },
         applySaved(confirmed) {
-          if (current() && !application.applied && confirmed.resultId === candidate.resultId) {
+          if (isCurrent() && !application.applied && confirmed.resultId === candidate.resultId) {
             application.applied = true;
             settled();
-            status({ state: 'saved', savedAt: confirmed.savedAt });
+            status(
+              application.retain || !ownsInput()
+                ? { state: 'settled' }
+                : { state: 'saved', savedAt: confirmed.savedAt },
+            );
           }
           return undefined;
         },
       });
       if (!application.applied) {
-        if (result.state === 'superseded') markSuperseded(attempt);
-        else {
-          const draftError = result.state === 'unknown' && result.reason === 'storage';
-          status({ ...retryOnly, ...(draftError && { draftError }) });
-        }
-      } else if (
-        isCurrent() &&
-        result.state === 'saved' &&
-        result.draft === 'absent' &&
-        draft.fields.input === undefined
-      ) {
-        removalOutcome('removed');
+        if (result.state === 'superseded') return { superseded: true } as const;
+        const draftError = result.state === 'unknown' && result.reason === 'storage';
+        status({ ...retryOnly, ...(draftError && { draftError }) });
+      } else if (isCurrent() && result.state === 'saved' && result.draft === 'absent') {
+        if (application.retain) attempt.retired();
+        else removalOutcome('removed');
       }
     } catch {
       if (!application.applied) status(retryOnly);
     }
-    return { removal: application.probe?.queuedRemoval() };
+    const removal = application.probe?.queuedRemoval();
+    return {
+      removal: removal?.then((outcome) => {
+        if (!isCurrent()) return;
+        if (!application.retain) removalOutcome(outcome);
+        else if (outcome === 'removed') attempt.retired();
+      }),
+    };
+  }
+
+  async function finishSuperseded(attempt: SaveAttempt) {
+    const { signal, isCurrent, settled, status } = attempt;
+    if (!isCurrent()) return;
+    settled();
+    status({ state: 'superseded' });
+    try {
+      const retention = await retainedInput(attempt);
+      if (!retention || !isCurrent()) return;
+      const probe = await prepareRetirement(attempt, signal, retention);
+      if (!isCurrent()) return;
+      await new Promise<void>((resolve) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+        probe(
+          signal,
+          (inspection) => {
+            if (inspection.kind === 'matched') inspection.enqueueDelete();
+            resolve();
+            return undefined;
+          },
+          () => {
+            resolve();
+            return undefined;
+          },
+        );
+      });
+      if ((await probe.queuedRemoval()) === 'removed' && isCurrent()) attempt.retired();
+    } catch {
+      // The command is terminal even if local cleanup cannot be queued.
+    }
   }
 
   return async function poll(ref: AcceptedRef['ref'], attempt: SaveAttempt): Promise<void> {
-    const { signal, isCurrent, status, ownsInput, removalOutcome } = attempt;
+    const { signal, isCurrent, status } = attempt;
     const started = now();
     while (isCurrent()) {
       const result = await withCandidate(async () => {
@@ -107,8 +204,7 @@ export function createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSav
         if (
           reply.resultId !== ref.resultId ||
           !Number.isFinite(reply.savedAt) ||
-          Math.abs(reply.savedAt) > 8.64e15 ||
-          !ownsInput()
+          Math.abs(reply.savedAt) > 8.64e15
         ) {
           status(retryOnly);
           return;
@@ -118,17 +214,14 @@ export function createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSav
       });
       if (!result || !isCurrent()) return;
       if ('removal' in result) {
-        if (result.removal) {
-          const outcome = await result.removal;
-          if (isCurrent()) removalOutcome(outcome);
-        }
+        await result.removal;
+        return;
+      }
+      if ('superseded' in result || result.reply.state === 'superseded') {
+        await finishSuperseded(attempt);
         return;
       }
       const { reply } = result;
-      if (reply.state === 'superseded') {
-        markSuperseded(attempt);
-        return;
-      }
       if (reply.state === 'unknown') {
         status(retryOnly);
         return;
@@ -140,12 +233,6 @@ export function createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSav
       await waitForPoll(signal);
     }
   };
-}
-
-function markSuperseded({ isCurrent, settled, status }: SaveAttempt) {
-  if (!isCurrent()) return;
-  settled();
-  status({ state: 'superseded' });
 }
 
 function waitForPoll(signal: AbortSignal): Promise<void> {

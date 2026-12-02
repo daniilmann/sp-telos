@@ -10,7 +10,7 @@ import type {
   WeeklyWeek,
 } from '../platform/weekly-task-api';
 import { editorRecordAt, recordAt } from './commands';
-import { weeklyDraftKey } from './weekly-task-draft';
+import { weeklyDraftKey, weeklyDraftPrefix, weeklyReasonFromDraft } from './weekly-task-input';
 
 type TaskIdentity = Readonly<Pick<Task, 'id'> & Partial<Pick<Task, 'title'>>>;
 const weeklyStates = [
@@ -115,6 +115,11 @@ export interface WeeklyTaskOverviewView {
   readonly readOnlyReason?: string;
   readonly readError?: string;
   readonly draftError?: string;
+  readonly draftsPending?: true;
+  readonly detachedReasons?: readonly {
+    readonly taskId: string;
+    readonly input: NonNullable<ReturnType<typeof weeklyReasonFromDraft>>;
+  }[];
 }
 
 export function weeklyOverviewRow(view: WeeklyTaskOverviewView | undefined, taskId: string) {
@@ -292,14 +297,23 @@ function withWeeklyDrafts(
   observed: ReadonlyMap<string, Draft>,
 ): WeeklyTaskOverviewView {
   const groups = emptyGroups();
+  const visible = new Set<string>();
   for (const state of weeklyStates) {
     groups[state] = candidates[state].flatMap((row) => {
       const draft = observed.get(row.id);
+      visible.add(row.id);
       if (draft) return [{ ...row, draft }];
       return row.stale ? [] : [row];
     });
   }
-  return { ...view, groups };
+  const detachedReasons =
+    view.activeComplete && view.archiveComplete
+      ? [...observed].flatMap(([taskId, draft]) => {
+          const input = visible.has(taskId) ? undefined : weeklyReasonFromDraft(draft);
+          return input ? [{ taskId, input }] : [];
+        })
+      : [];
+  return { ...view, groups, ...(detachedReasons.length > 0 && { detachedReasons }) };
 }
 
 async function observeDraft(
@@ -321,6 +335,7 @@ async function observeDraft(
 }
 
 async function readDrafts(
+  view: WeeklyTaskOverviewView,
   candidates: WeeklyTaskOverviewView['groups'],
   drafts: OverviewDrafts,
   observed: Map<string, Draft>,
@@ -340,11 +355,20 @@ async function readDrafts(
       if (!keys.has(weeklyDraftKey(id))) observed.delete(id);
     }
   }
-  const rowsWithDrafts = Object.values(candidates)
-    .flat()
-    .filter(({ id }) => keys.has(weeklyDraftKey(id)));
+  const ids = new Set(
+    Object.values(candidates)
+      .flat()
+      .map(({ id }) => id)
+      .filter((id) => keys.has(weeklyDraftKey(id))),
+  );
+  if (view.activeComplete && view.archiveComplete) {
+    for (const key of keys) {
+      if (!key.startsWith(weeklyDraftPrefix) || key.length === weeklyDraftPrefix.length) continue;
+      ids.add(key.slice(weeklyDraftPrefix.length));
+    }
+  }
   const failures = await Promise.all(
-    rowsWithDrafts.map(({ id }) => observeDraft(id, drafts, observed, isCurrent)),
+    [...ids].map((id) => observeDraft(id, drafts, observed, isCurrent)),
   );
   return list.failed || failures.includes(true);
 }
@@ -391,10 +415,10 @@ export function createWeeklyTaskOverview({
 
       // Remember host rows even when their draft reads are still pending.
       candidates = draftCandidates(hostView, candidates);
-      show(withWeeklyDrafts(hostView, candidates, observed));
+      show({ ...withWeeklyDrafts(hostView, candidates, observed), draftsPending: true });
       if (!isCurrent()) return;
       const refreshedDrafts = new Map(observed);
-      const failed = await readDrafts(candidates, drafts, refreshedDrafts, isCurrent);
+      const failed = await readDrafts(hostView, candidates, drafts, refreshedDrafts, isCurrent);
       if (!isCurrent()) return;
       observed = refreshedDrafts;
       show({

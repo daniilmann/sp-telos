@@ -47,7 +47,7 @@ interface Dependencies extends WeeklyDraftSaveMethod {
   readonly readSaveState: (ref: AcceptedRef['ref']) => Promise<WeeklyTaskSaveState>;
   readonly onStatus: (status: WeeklyDraftStatus) => void;
   readonly onAccepted?: () => void;
-  readonly onRemoval?: (taskId: string, outcome: WeeklyRemovalOutcome) => void;
+  readonly onRemoval?: (taskId: string, outcome: WeeklyRemovalOutcome | 'retired') => void;
   readonly currentPlan?: (taskId: string) => WeeklyTarget | undefined;
   readonly onInput?: (taskId: string, input: WeeklyReasonInput | undefined) => void;
   readonly onInputWrite?: (taskId: string, saved: boolean) => void;
@@ -61,8 +61,16 @@ interface DraftIntent {
 }
 
 type NewCommand = { readonly kind: 'new'; readonly target: WeeklyTarget } & (
-  | { readonly command: 'plan' | WeeklyDirectAction; readonly input?: never }
-  | { readonly command: WeeklyReasonAction; readonly input: WeeklyReasonInput }
+  | {
+      readonly command: 'plan' | WeeklyDirectAction;
+      readonly input?: never;
+      readonly draft?: never;
+    }
+  | {
+      readonly command: WeeklyReasonAction;
+      readonly input: WeeklyReasonInput;
+      readonly draft: Draft | undefined;
+    }
 );
 type Action = NewCommand | { readonly kind: 'resume' | 'retry' };
 
@@ -148,7 +156,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       if (!closed && stillEditing) onInputWrite(taskId, saved);
     },
   );
-  const poll = createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSave });
+  const poll = createWeeklyTaskSave({ drafts, readSaveState, applyWeeklyTaskSave, writeDraft });
   let closed = false;
 
   function run(taskId: string, action: Action): Promise<void> {
@@ -198,6 +206,10 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
         settled: () => {
           request.phase = 'settled';
         },
+        rebaseInput: (before, after) => {
+          inputs.rebase(taskId, before, after);
+        },
+        retired: () => onRemoval?.(taskId, 'retired'),
         removalOutcome(outcome) {
           attempts.removalWarning(taskId, outcome === 'failed');
           if (outcome === 'removed') inputs.removed(taskId, request.draft);
@@ -241,7 +253,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
 
     if (action.kind === 'new' && (!request || canReplace(request, action))) {
       const draft = draftForAction(taskId, action, value);
-      if (!draft || (action.input && !inputs.canClaim(taskId, action.input, value))) {
+      if (!draft || (action.input && !inputs.canClaim(taskId, action.input, value, action.draft))) {
         status({ state: 'unknown', draftError: true });
         return;
       }
@@ -255,7 +267,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       if (action.input) {
         inputs.committed(taskId, action.input, draft);
         onInputWrite(taskId, true);
-      }
+      } else inputs.rebase(taskId, value, draft);
       request = { intent: draft.fields.intent, draft, phase: 'waiting' };
     }
     if (!request || request.phase === 'rejected' || request.phase === 'changed') {
@@ -332,9 +344,9 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
     editReason(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Draft) {
       if (!closed) return inputs.edit(taskId, input, reason, draft);
     },
-    applyReason(target: WeeklyTarget, input: WeeklyReasonInput) {
+    applyReason(target: WeeklyTarget, input: WeeklyReasonInput, draft?: Draft) {
       if (!canAct(target.row, input.kind) || weeklyReasonError(input.reason)) return;
-      return run(target.row.taskId, { kind: 'new', command: input.kind, target, input });
+      return run(target.row.taskId, { kind: 'new', command: input.kind, target, input, draft });
     },
     retry(taskId: string): Promise<void> {
       return run(taskId, { kind: 'retry' });

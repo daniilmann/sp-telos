@@ -9,7 +9,6 @@ import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './ap
 import { createWeeklyTaskDraft } from './app/weekly-task-draft';
 import {
   createWeeklyTaskOverview,
-  weeklyOverviewRow,
   weeklyOverviewTarget,
   type WeeklyTaskOverviewView,
 } from './app/weekly-task-overview';
@@ -285,18 +284,12 @@ function View() {
             const target = currentPlan(taskId, token);
             if (target) void weeklyDraft.select(target, kind, target.draft);
           },
-          edit(taskId, input, reason) {
-            if (!editorOpen)
-              void weeklyDraft.editReason(
-                taskId,
-                input,
-                reason,
-                weeklyOverviewRow(latestWeekly, taskId)?.draft,
-              );
+          edit(taskId, input, reason, draft) {
+            if (!editorOpen) void weeklyDraft.editReason(taskId, input, reason, draft);
           },
-          apply(taskId, input, token) {
+          apply(taskId, input, token, draft) {
             const target = currentPlan(taskId, token);
-            if (target) void weeklyDraft.applyReason(target, input);
+            if (target) void weeklyDraft.applyReason(target, input, draft);
           },
         },
       }),

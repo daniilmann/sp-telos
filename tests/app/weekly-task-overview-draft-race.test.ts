@@ -39,6 +39,14 @@ const draftZ: Draft = {
   baseVer: 'version-Z',
   at: 200,
 };
+const input = {
+  id: 'existing',
+  revision: 'newer',
+  kind: 'cancel',
+  expectedToken: 'version-Z',
+  reason: 'Локальная причина для Z',
+};
+const reasonDraft = { ...draftZ, fields: { input } };
 
 async function fixture(savedDraft: Draft | undefined) {
   const db = createFakeDraftDatabase();
@@ -143,6 +151,7 @@ it.each([
   { delayed: 'list', draft: draftZ, scenario: 'saved draft' },
   { delayed: 'read', draft: draftZ, scenario: 'saved draft' },
   { delayed: 'list', draft: undefined, scenario: 'no draft' },
+  { delayed: 'read', draft: reasonDraft, scenario: 'saved cancellation reason' },
 ])('refreshes a partial archive with $scenario while R1 waits for $delayed', async (testCase) => {
   const f = await fixture(testCase.draft);
   const entered = createDeferred();
@@ -181,6 +190,7 @@ it.each([
     const reads = await f.refreshWithEmptyArchive(false);
     const view = structuredClone(f.view());
     expectFreshX(view, false);
+    expect(view?.detachedReasons).toBeUndefined();
     second = {
       reads,
       view,
@@ -200,9 +210,12 @@ it.each([
   const nextView = structuredClone(f.view());
   expectFreshX(nextView, false);
 
-  expect(await f.refreshWithEmptyArchive(true)).toEqual([]);
+  expect(await f.refreshWithEmptyArchive(true)).toEqual(testCase.draft ? [draftKey] : []);
   expectFreshX(f.view(), true);
   expect(f.view()?.groups.closed).toEqual([]);
+  expect(f.view()?.detachedReasons).toEqual(
+    testCase.draft === reasonDraft ? [{ taskId: 'Z', input }] : undefined,
+  );
   f.expectNoWrites();
 
   const partial = {

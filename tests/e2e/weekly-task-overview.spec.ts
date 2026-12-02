@@ -1,244 +1,28 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { Task } from '@super-productivity/plugin-api';
-import { build } from 'esbuild';
-import type {
-  AcceptedRef,
-  WeeklyActionRow,
-  WeeklyIntentMethods,
-  WeeklyIntentRequest,
-  WeeklyState,
-  WeeklyTaskSaveState,
-} from '../../src/platform/weekly-task-api';
-
-const origin = 'https://telos.test';
-const zone = 'Europe/Moscow';
-const cutoff = Date.parse('2026-12-06T21:00:00Z');
-const initialTime = cutoff - 5_000;
-const weekMs = 7 * 24 * 60 * 60 * 1_000;
-const oldEndDate = '2026-12-07';
-const newEndDate = '2026-12-14';
-const returnDate = '2026-11-30';
-const returnReason = 'Сдвинулся срок поставки';
-const taskTitle = 'Сверить список';
-const taskId = 'check-list';
-const uncertain = /предварительн|неопредел[её]н|не\s*подтвержд/iu;
-
-type TimeStatus = 'confirmed' | 'localEstimate' | 'crossesWeekBoundary';
-type BoundaryResponse = 'fresh' | 'stale' | 'error';
-type ReadResult = 'old week' | 'new week' | 'read error';
-type ActiveTask = { state: WeeklyState; token: string };
-
-const activeActions = {
-  backlog: ['plan', 'close', 'cancel'],
-  planned: ['unplan', 'close', 'cancel'],
-  closed: ['reopen'],
-  cancelled: ['reopen'],
-} as const satisfies Record<WeeklyState, WeeklyActionRow['availableActions']>;
-
-declare global {
-  interface Window {
-    weeklyOverviewReads: ReadResult[];
-    weeklyActionHost: {
-      sent: { request: WeeklyIntentRequest; messageId: string }[];
-      opened: string[];
-      saveReads: AcceptedRef['ref'][];
-      reviseRow(token: string, reason: string): void;
-      finishSave(): void;
-    };
-  }
-}
+import type { WeeklyState } from '../../src/platform/weekly-task-api';
+import {
+  readReason,
+  reason as storedReason,
+  seedReason,
+  token as storedToken,
+} from './weekly-reason-storage';
+import {
+  buildOverview,
+  cutoff,
+  newEndDate,
+  oldEndDate,
+  openOverview,
+  returnDate,
+  returnReason,
+  taskId,
+  taskTitle,
+  uncertain,
+  weekMs,
+  zone,
+} from './weekly-task-overview.fixture';
 
 test.use({ timezoneId: zone });
-
-let bundle: string;
-test.beforeAll(async () => {
-  const { outputFiles } = await build({
-    entryPoints: ['src/ui.tsx'],
-    bundle: true,
-    format: 'iife',
-    target: 'es2020',
-    write: false,
-  });
-  const [ui] = outputFiles;
-  if (!ui) throw new Error('The overview UI bundle was not generated');
-  bundle = ui.text;
-});
-
-async function openOverview(
-  page: Page,
-  timeStatus: TimeStatus = 'confirmed',
-  firstBoundaryResponse: BoundaryResponse = 'fresh',
-  activeTask?: ActiveTask,
-) {
-  if (activeTask) {
-    await page.clock.setFixedTime(initialTime);
-  } else {
-    await page.clock.install({ time: initialTime - 1_000 });
-    await page.clock.pauseAt(initialTime);
-  }
-  await page.route('**/*', (route) =>
-    route.request().url() === `${origin}/`
-      ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="app"></div>' })
-      : route.abort(),
-  );
-  await page.goto(origin);
-  await page.evaluate(
-    (fixture) => {
-      const task: Task = {
-        id: fixture.taskId,
-        title: fixture.taskTitle,
-        projectId: null,
-        isDone: fixture.activeTask?.state === 'closed' || fixture.activeTask?.state === 'cancelled',
-        tagIds: [],
-        subTaskIds: [],
-        timeEstimate: 0,
-        timeSpent: 0,
-        created: fixture.cutoff - 3 * fixture.weekMs,
-      };
-      const reads: ReadResult[] = [];
-      const hookEvents = new EventTarget();
-      window.weeklyOverviewReads = reads;
-      let hasReadPastCutoff = false;
-      const state = fixture.activeTask?.state ?? 'backlog';
-      let lifecycleToken = fixture.activeTask?.token ?? 'lifecycle';
-      let lastAdjustment: { transitionId: string; reason: string } | null = null;
-      const writeAvailability = fixture.activeTask
-        ? ({ available: true } as const)
-        : ({ available: false, reason: 'writeDisabled' } as const);
-      const sent: Window['weeklyActionHost']['sent'] = [];
-      const opened: string[] = [];
-      const saveReads: AcceptedRef['ref'][] = [];
-      const ref = { opId: 'host-op', resultId: 'host-result' };
-      let finishSave!: () => void;
-      const saveState = new Promise<WeeklyTaskSaveState>((resolve) => {
-        finishSave = () => {
-          resolve({ state: 'superseded', sync: 'ok' });
-        };
-      });
-      window.weeklyActionHost = {
-        sent,
-        opened,
-        saveReads,
-        reviseRow(token, reason) {
-          lifecycleToken = token;
-          lastAdjustment = { transitionId: 'external-unplan', reason };
-        },
-        finishSave,
-      };
-      const weeklyWrites: WeeklyIntentMethods = {
-        sendWeeklyTaskIntent(request, messageId) {
-          sent.push({ request, messageId });
-          return Promise.resolve({ state: 'accepted', ref });
-        },
-        async getWeeklyTaskSaveState(acceptedRef) {
-          saveReads.push(acceptedRef);
-          return saveState;
-        },
-        applyWeeklyTaskSave() {
-          return Promise.resolve({ state: 'unknown', reason: 'proof' });
-        },
-      };
-      Object.assign(window, {
-        PluginAPI: {
-          ...(fixture.activeTask && weeklyWrites),
-          getTasks: () => Promise.resolve([task]),
-          getArchivedTasks: () => Promise.resolve([]),
-          selectTask: (id: string) => {
-            opened.push(id);
-            return Promise.resolve();
-          },
-          getAppState: () => Promise.resolve({ projects: {}, tags: {} }),
-          listSyncedDataKeys: () => Promise.resolve([]),
-          loadSyncedData: () => Promise.resolve(null),
-          registerHook(hook: string, handler: EventListener) {
-            hookEvents.addEventListener(hook, handler);
-          },
-          getWeeklyTaskOverview() {
-            const pastCutoff = Date.now() >= fixture.cutoff;
-            const firstAfterCutoff = pastCutoff && !hasReadPastCutoff;
-            hasReadPastCutoff ||= pastCutoff;
-            if (firstAfterCutoff && fixture.firstBoundaryResponse === 'error') {
-              reads.push('read error');
-              return Promise.reject(new Error('Temporary weekly overview read failure'));
-            }
-            const next =
-              pastCutoff && !(firstAfterCutoff && fixture.firstBoundaryResponse === 'stale');
-            reads.push(next ? 'new week' : 'old week');
-            const startUtc = next ? fixture.cutoff : fixture.cutoff - fixture.weekMs;
-            return Promise.resolve({
-              version: 1,
-              week: {
-                startUtc,
-                endUtc: startUtc + fixture.weekMs,
-                endDate: next ? fixture.newEndDate : fixture.oldEndDate,
-                zone: fixture.zone,
-              },
-              timeStatus: fixture.timeStatus,
-              completeness: { active: true, young: true, old: true },
-              writeAvailability,
-              rows: [
-                {
-                  taskId: task.id,
-                  source: 'active',
-                  state,
-                  deadlineDay: null,
-                  deadlineWithTime: null,
-                  priority: null,
-                  cancellation:
-                    state === 'cancelled'
-                      ? { transitionId: 'host-cancellation', reason: 'Поставка отменена' }
-                      : null,
-                  lastAdjustment,
-                  lastReturn: {
-                    assignmentId: 'previous-plan',
-                    endDate: fixture.returnDate,
-                    endUtc: fixture.cutoff - fixture.weekMs,
-                    zone: fixture.zone,
-                    certainty: fixture.timeStatus === 'confirmed' ? 'confirmed' : 'provisional',
-                    reason: fixture.returnReason,
-                  },
-                  lifecycleToken,
-                  priorityToken: 'priority',
-                  writeAvailability,
-                  availableActions: fixture.activeTask ? fixture.activeActions[state] : [],
-                },
-              ],
-            });
-          },
-        },
-      });
-      window.addEventListener('message', ({ data }) => {
-        if (data?.type === 'PLUGIN_MESSAGE' && data.message.cmd === 'compatibility') {
-          window.postMessage(
-            { type: 'PLUGIN_MESSAGE_RESPONSE', messageId: data.messageId, result: null },
-            location.origin,
-          );
-        }
-      });
-    },
-    {
-      cutoff,
-      weekMs,
-      zone,
-      taskTitle,
-      taskId,
-      oldEndDate,
-      newEndDate,
-      returnDate,
-      returnReason,
-      timeStatus,
-      firstBoundaryResponse,
-      activeActions,
-      activeTask,
-    },
-  );
-  await page.addScriptTag({ content: bundle });
-  if (!activeTask) await page.clock.runFor(250);
-
-  const overview = page.getByRole('region', { name: 'Недельный обзор' });
-  await expect(overview.getByText(oldEndDate)).toBeVisible();
-  return overview;
-}
+test.beforeAll(buildOverview);
 
 for (const timeStatus of ['confirmed', 'localEstimate', 'crossesWeekBoundary'] as const) {
   test(`shows the week and return date with the right certainty (${timeStatus})`, async ({
@@ -418,3 +202,54 @@ for (const [state, kind, label, reason] of [
     await expectSingleSubmit(page, { kind, expectedToken: token, reason });
   });
 }
+
+test('cold reason form waits for its draft while the row, plan and navigation are ready', async ({
+  page,
+}) => {
+  const overview = await openOverview(
+    page,
+    'confirmed',
+    'fresh',
+    { state: 'backlog', token: storedToken },
+    (browser) => seedReason(browser, taskId, true),
+  );
+  const cancel = overview.getByRole('button', { name: 'Отменить задачу', exact: true });
+  const form = overview.getByRole('textbox', { name: /причин/iu });
+  await expect(overview.getByRole('button', { name: 'В план на эту неделю' })).toBeEnabled();
+  await overview.getByRole('button', { name: taskTitle }).click();
+  await expect.poll(() => page.evaluate(() => window.weeklyActionHost.opened)).toEqual([taskId]);
+  await expect(cancel).toHaveCount(0);
+  await expect(form).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event('release-draft-read')));
+  await expect(form).toHaveValue(storedReason);
+  await form.fill('Изменённая причина');
+  await expect
+    .poll(() => readReason(page, taskId))
+    .toMatchObject({
+      fields: {
+        input: { id: 'existing', expectedToken: storedToken, reason: 'Изменённая причина' },
+      },
+    });
+  expect(await page.evaluate(() => window.weeklyActionHost.sent)).toEqual([]);
+});
+
+test('cold local reason is shown by task ID and follows the returning row', async ({ page }) => {
+  const overview = await openOverview(
+    page,
+    'confirmed',
+    'fresh',
+    { state: 'backlog', token: storedToken, missing: true },
+    (browser) => seedReason(browser, taskId),
+  );
+  const local = overview.getByRole('region', { name: 'Локальные недельные черновики' });
+  await expect(local.getByText(taskId, { exact: true })).toBeVisible();
+  await expect(local.getByText(storedReason.trim(), { exact: true })).toBeVisible();
+  await expect(local.getByRole('button')).toHaveCount(0);
+  await page.evaluate(() => {
+    window.weeklyActionHost.setRowVisible(true);
+  });
+  await page.getByRole('button', { name: 'Обновить', exact: true }).first().click();
+  await expect(overview.getByRole('textbox', { name: /причин/iu })).toHaveValue(storedReason);
+  await expect(local).toHaveCount(0);
+  expect(await page.evaluate(() => window.weeklyActionHost.sent)).toEqual([]);
+});

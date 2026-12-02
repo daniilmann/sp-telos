@@ -8,6 +8,7 @@ export type { WeeklyActions } from './WeeklyTaskActions';
 
 interface TaskActions extends WeeklyActions {
   readonly actionsAvailable?: boolean;
+  readonly draftsPending?: boolean;
   readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
 }
@@ -139,7 +140,12 @@ export function WeeklyTaskOverview({
 }: TaskActions & { readonly view: WeeklyTaskOverviewView | undefined }) {
   const actionsAvailable = Boolean(view?.week && !view.readError && !view.readOnlyReason);
   const planWeekly = actionsAvailable ? actions.planWeekly : undefined;
-  const rowActions = { ...actions, planWeekly, actionsAvailable };
+  const rowActions = {
+    ...actions,
+    planWeekly,
+    actionsAvailable,
+    draftsPending: !!view?.draftsPending,
+  };
   return (
     <section class="stack" aria-labelledby="weekly-task-heading">
       <h2 id="weekly-task-heading">Недельный обзор</h2>
@@ -171,6 +177,20 @@ export function WeeklyTaskOverview({
             <TaskRows rows={view.groups[state]} {...rowActions} />
           </section>
         ))}
+      {view?.detachedReasons && (
+        <section class="stack" aria-labelledby="weekly-local-drafts">
+          <h3 id="weekly-local-drafts">Локальные недельные черновики</h3>
+          <ul class="list">
+            {view.detachedReasons.map(({ taskId, input }) => (
+              <li key={taskId} class="list-item stack">
+                <strong>{taskId}</strong>
+                <div>{input.kind === 'cancel' ? 'Причина отмены' : 'Причина снятия с плана'}</div>
+                <p style={{ whiteSpace: 'pre-wrap' }}>{input.reason}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </section>
   );
 }

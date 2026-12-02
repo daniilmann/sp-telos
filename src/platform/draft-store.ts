@@ -2,10 +2,11 @@ import { canonicalJson } from '../core/records';
 import { claimDraft, isDraft, matchesExactDraft, putDraft } from './draft-store-put';
 import {
   createWeeklyDraftProbe,
-  type WeeklyDraftProbe,
+  type PrepareWeeklyRemoval,
   type WeeklyRemoval,
 } from './draft-store-weekly-removal';
 
+export { matchesExactDraft } from './draft-store-put';
 export type {
   WeeklyDraftInspection,
   WeeklyDraftProbe,
@@ -62,12 +63,7 @@ export interface DraftStore {
 export interface WeeklyDraftStore extends DraftStore {
   claimWeekly(key: string, draft: Draft, replace?: Draft): Promise<boolean>;
   waitForWeeklyRemoval(key: string): Promise<void> | undefined;
-  prepareWeeklyRemoval(
-    key: string,
-    expected: Draft,
-    isCurrent: () => boolean,
-    signal: AbortSignal,
-  ): Promise<WeeklyDraftProbe>;
+  prepareWeeklyRemoval: PrepareWeeklyRemoval;
 }
 
 type Factory = Pick<IDBFactory, 'open'>;
@@ -409,7 +405,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       enqueue(key, undefined, { expected, stillCurrent, outcome, matchTime, success: 'removed' });
       return outcome;
     },
-    async prepareWeeklyRemoval(key, expected, isCurrent, signal) {
+    async prepareWeeklyRemoval(key, expected, isCurrent, signal, replacement) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       const original = structuredClone(expected);
       return createWeeklyDraftProbe(await database(), STORE_NAME, key, {
@@ -417,6 +413,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
         signal,
         isFree: () => !pending.has(key) && !claims.has(key),
         matches: (stored) => matchesExactDraft(stored, original),
+        ...(replacement && { replacement }),
         enqueue: (weekly) => {
           enqueue(key, undefined, undefined, weekly);
         },

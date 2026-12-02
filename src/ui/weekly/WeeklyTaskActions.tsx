@@ -1,6 +1,7 @@
 import { saveMessage } from '../../app/save-status';
 import {
   canAct,
+  isReasonAction,
   weeklyReasonError,
   type WeeklyDirectAction,
   type WeeklyReasonAction,
@@ -16,8 +17,8 @@ export interface WeeklyCommands {
   readonly inputs: ReadonlyMap<string, WeeklyReasonInput | undefined>;
   readonly inputErrors: ReadonlySet<string>;
   select(taskId: string, kind: Action, token: string): void;
-  edit(taskId: string, input: WeeklyReasonInput, reason: string): void;
-  apply(taskId: string, input: WeeklyReasonInput, token: string): void;
+  edit(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Row['draft']): void;
+  apply(taskId: string, input: WeeklyReasonInput, token: string, draft?: Row['draft']): void;
 }
 
 export interface WeeklyActions {
@@ -35,7 +36,7 @@ const actions = [
 ] as const satisfies readonly (readonly [Action, string])[];
 const reasonLabels = { unplan: 'Снять с плана', cancel: 'Отменить задачу' } as const;
 
-function weeklyStatusMessage(status: WeeklyDraftStatus): string {
+function weeklyStatusMessage(status: WeeklyDraftStatus): string | undefined {
   switch (status.state) {
     case 'changed':
       return 'Неделя или состояние задачи изменились. Проверьте текущий недельный обзор.';
@@ -47,6 +48,8 @@ function weeklyStatusMessage(status: WeeklyDraftStatus): string {
       return 'Ожидаются актуальные данные для действия.';
     case 'saved':
       return saveMessage(status);
+    case 'settled':
+      return;
     default:
       return saveMessage({ state: status.state });
   }
@@ -56,12 +59,14 @@ function ReasonForm({
   taskId,
   input,
   commands,
+  draft,
   token,
   canApply,
 }: {
   readonly taskId: string;
   readonly input: WeeklyReasonInput;
   readonly commands: WeeklyCommands;
+  readonly draft: Row['draft'];
   readonly token: string | undefined;
   readonly canApply: boolean;
 }) {
@@ -72,7 +77,7 @@ function ReasonForm({
       class="stack"
       onSubmit={(event) => {
         event.preventDefault();
-        if (canApply && token && !error) commands.apply(taskId, input, token);
+        if (canApply && token && !error) commands.apply(taskId, input, token, draft);
       }}
     >
       <label>
@@ -80,7 +85,7 @@ function ReasonForm({
         <textarea
           value={input.reason}
           onInput={(event) => {
-            commands.edit(taskId, input, event.currentTarget.value);
+            commands.edit(taskId, input, event.currentTarget.value, draft);
           }}
         />
       </label>
@@ -122,9 +127,11 @@ export function WeeklyTaskActions({
   retryWeekly,
   weeklyCommands,
   actionsAvailable,
+  draftsPending,
 }: WeeklyActions & {
   readonly row: Row;
   readonly actionsAvailable?: boolean;
+  readonly draftsPending?: boolean;
 }) {
   const { status } = weeklyStatuses.get(row.id) ?? {};
   const state = status?.state;
@@ -160,6 +167,7 @@ export function WeeklyTaskActions({
         actions.map(
           ([kind, label]) =>
             kind !== input?.kind &&
+            (!draftsPending || !isReasonAction(kind)) &&
             canAct(actionRow, kind) && (
               <button
                 key={kind}
@@ -177,6 +185,7 @@ export function WeeklyTaskActions({
           taskId={row.id}
           input={input}
           commands={weeklyCommands}
+          draft={row.draft}
           token={actionRow?.lifecycleToken}
           canApply={
             canAct(actionRow, input.kind) &&
@@ -201,9 +210,10 @@ export function WeeklyTaskActions({
 
 function AttemptStatus({ status }: { readonly status: WeeklyDraftStatus }) {
   const { removalFailed } = status;
+  const message = weeklyStatusMessage(status);
   return (
     <>
-      <p role="status">{weeklyStatusMessage(status)}</p>
+      {message && <p role="status">{message}</p>}
       {(removalFailed || (status.state === 'unknown' && status.draftError)) && (
         <p class="callout callout--warning" role="status">
           {removalFailed

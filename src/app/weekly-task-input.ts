@@ -1,5 +1,5 @@
 import { canonicalJson, isObject } from '../core/records';
-import type { Draft, WeeklyDraftStore } from '../platform/draft-store';
+import { matchesExactDraft, type Draft, type WeeklyDraftStore } from '../platform/draft-store';
 import { newId, now } from '../platform/facade';
 import { isReasonAction, type WeeklyReasonAction } from './weekly-task-command';
 
@@ -13,11 +13,13 @@ export interface WeeklyReasonInput {
 
 interface Form {
   input: WeeklyReasonInput;
-  stored: WeeklyReasonInput | undefined;
+  stored: Draft | undefined;
 }
 
+export const weeklyDraftPrefix = 'weekly:';
+
 export function weeklyDraftKey(taskId: string): string {
-  return `weekly:${taskId}`;
+  return weeklyDraftPrefix + taskId;
 }
 
 export function sameWeeklyInput(
@@ -74,18 +76,19 @@ export function createWeeklyReasonInputs(
   const forms = new Map<string, Form>();
 
   function open(taskId: string, kind: WeeklyReasonAction, expectedToken: string, draft?: Draft) {
-    const stored = weeklyReasonFromDraft(draft);
     const previous = forms.get(taskId);
-    const owned = previous ? previous.stored : stored;
-    const existing = [previous?.input, owned].find((input) => input?.kind === kind);
+    const stored = previous ? previous.stored : draft;
+    const existing = [previous?.input, weeklyReasonFromDraft(stored)].find(
+      (input) => input?.kind === kind,
+    );
     const input = existing ?? { id: newId(), revision: newId(), kind, expectedToken, reason: '' };
     if (previous) previous.input = input;
-    else forms.set(taskId, { input, stored: owned });
+    else forms.set(taskId, { input, stored });
     publish(taskId, input);
   }
 
   function edit(taskId: string, shown: WeeklyReasonInput, reason: string, draft?: Draft) {
-    const form = forms.get(taskId) ?? { input: shown, stored: weeklyReasonFromDraft(draft) };
+    const form = forms.get(taskId) ?? { input: shown, stored: draft };
     if (form.input.id !== shown.id || form.input.reason === reason) return;
     const input = { ...form.input, revision: newId(), reason };
     form.input = input;
@@ -97,21 +100,16 @@ export function createWeeklyReasonInputs(
       await drafts.waitForWeeklyRemoval(key);
       const { failed, value } = await drafts.read(key);
       if (forms.get(taskId)?.input !== input) return;
-      const observed = weeklyReasonFromDraft(value);
-      const matches = !value || sameWeeklyInput(observed, form.stored);
+      const replacement = {
+        fields: { ...value?.fields, input },
+        baseVer: input.expectedToken,
+        at: now(),
+      };
       const saved =
         !failed &&
-        matches &&
-        (await drafts.claimWeekly(
-          key,
-          {
-            fields: { ...value?.fields, input },
-            baseVer: input.expectedToken,
-            at: now(),
-          },
-          value,
-        ));
-      if (saved) form.stored = input;
+        sameRecord(value, form.stored) &&
+        (await drafts.claimWeekly(key, replacement, value));
+      if (saved) form.stored = replacement;
       onWrite(taskId, saved, forms.get(taskId)?.input === input);
     });
   }
@@ -120,14 +118,20 @@ export function createWeeklyReasonInputs(
     const stored = weeklyReasonFromDraft(draft);
     const form = forms.get(taskId);
     if (!form || !stored || form.input.id !== requested.id) return;
-    form.stored = stored;
+    form.stored = draft;
     if (form.input === requested && stored.expectedToken !== requested.expectedToken) {
       form.input = stored;
       publish(taskId, stored);
     }
   }
 
+  function rebase(taskId: string, previous: Draft | undefined, next?: Draft) {
+    const form = forms.get(taskId);
+    if (form && sameRecord(form.stored, previous)) form.stored = next;
+  }
+
   function removed(taskId: string, draft: Draft) {
+    rebase(taskId, draft);
     const previous = weeklyReasonFromDraft(draft);
     if (!previous) return;
     const form = forms.get(taskId);
@@ -140,14 +144,23 @@ export function createWeeklyReasonInputs(
     open,
     edit,
     committed,
+    rebase,
     removed,
     current: (taskId: string) => forms.get(taskId)?.input,
-    canClaim(taskId: string, shown: WeeklyReasonInput, draft: Draft | undefined): boolean {
+    canClaim(
+      taskId: string,
+      shown: WeeklyReasonInput,
+      draft: Draft | undefined,
+      displayed: Draft | undefined,
+    ): boolean {
       const form = forms.get(taskId);
-      const observed = weeklyReasonFromDraft(draft);
       return form
-        ? sameWeeklyInput(form.input, shown) && (!draft || sameWeeklyInput(form.stored, observed))
-        : sameWeeklyInput(shown, observed);
+        ? sameWeeklyInput(form.input, shown) && sameRecord(form.stored, draft)
+        : sameWeeklyInput(shown, weeklyReasonFromDraft(displayed)) && sameRecord(displayed, draft);
     },
   };
+}
+
+function sameRecord(first: Draft | undefined, second: Draft | undefined): boolean {
+  return first === undefined ? second === undefined : matchesExactDraft(second, first);
 }
