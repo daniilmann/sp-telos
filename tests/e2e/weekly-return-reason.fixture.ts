@@ -13,6 +13,8 @@ import type {
 } from '../../src/platform/weekly-task-api';
 import {
   cutoff,
+  neighborId,
+  neighborTitle,
   oldEndDate,
   openOverview,
   taskId,
@@ -38,6 +40,8 @@ export const previousReturn = {
 } as const;
 export const startToken = 'lifecycle-before-delivery';
 export const laterToken = 'lifecycle-after-delivery';
+export const neighborToken = 'neighbor-lifecycle';
+export const neighborReturn = { ...previousReturn, reason: 'Ждём ответ поставщика' };
 
 type Options = Readonly<{
   archived?: boolean;
@@ -45,6 +49,7 @@ type Options = Readonly<{
   readOnly?: boolean;
   offersReason?: boolean;
   lastReturn?: WeeklyReturnFact;
+  withNeighbor?: boolean;
 }>;
 type Intent = WeeklyIntentRequest['intent'];
 type Operation = Readonly<{ intent: Intent; ref: AcceptedRef['ref']; current: () => boolean }>;
@@ -66,14 +71,26 @@ async function installReturnReasonHost(page: Page, options: Options) {
   const activeState = options.planned ? 'planned' : 'backlog';
   const initialState: WeeklyActionRow['state'] = options.archived ? 'closed' : activeState;
   await page.evaluate(
-    ({ options, initialState, currentWeek, returned, startToken, laterToken, taskId }) => {
+    ({
+      options,
+      initialState,
+      currentWeek,
+      returned,
+      startToken,
+      laterToken,
+      taskId,
+      neighbor,
+    }) => {
       const api = PluginAPI;
       const getTasks = api.getTasks.bind(api);
-      let lastReturn: WeeklyReturnFact | null = options.lastReturn ?? returned;
+      const returns = new Map<string, WeeklyReturnFact | null>([
+        [taskId, options.lastReturn ?? returned],
+      ]);
+      if (options.withNeighbor) returns.set(neighbor.id, neighbor.lastReturn);
       let lifecycleToken: string = startToken;
       let state: WeeklyActionRow['state'] = initialState;
       let lastAdjustment: { transitionId: string; reason: string } | null = null;
-      let currentNote: string | undefined;
+      const currentNotes = new Map<string, string>();
       let currentPlan: string | undefined;
       const operations = new Map<string, Operation>();
       const confirmed = new Map<string, number>();
@@ -85,10 +102,11 @@ async function installReturnReasonHost(page: Page, options: Options) {
         ? { available: false, reason: 'writeDisabled' }
         : { available: true };
 
-      function actions(): WeeklyActionRow['availableActions'] {
+      function actions(id: string): WeeklyActionRow['availableActions'] {
         if (!writeAvailability.available) return [];
         const reason =
-          lastReturn && options.offersReason !== false ? (['setReturnReason'] as const) : [];
+          returns.get(id) && options.offersReason !== false ? (['setReturnReason'] as const) : [];
+        if (id !== taskId) return reason;
         if (state === 'backlog') return [...reason, 'plan'];
         if (state === 'planned') return [...reason, 'unplan'];
         return reason;
@@ -113,11 +131,14 @@ async function installReturnReasonHost(page: Page, options: Options) {
       function applyIntent(intent: Intent, opId: string): Operation['current'] {
         switch (intent.kind) {
           case 'setReturnReason': {
+            const lastReturn = returns.get(intent.taskId);
             if (lastReturn?.assignmentId !== intent.assignmentId) throw new Error('staleTask');
             if (!validReason(intent.reason)) throw new Error('invalidInput');
-            lastReturn = { ...lastReturn, reason: intent.reason };
-            currentNote = opId;
-            return () => lastReturn?.assignmentId === intent.assignmentId && currentNote === opId;
+            returns.set(intent.taskId, { ...lastReturn, reason: intent.reason });
+            currentNotes.set(intent.taskId, opId);
+            return () =>
+              returns.get(intent.taskId)?.assignmentId === intent.assignmentId &&
+              currentNotes.get(intent.taskId) === opId;
           }
           case 'plan':
             if (!isCurrentWeek(intent.week)) throw new Error('staleWeek');
@@ -145,9 +166,9 @@ async function installReturnReasonHost(page: Page, options: Options) {
         }
         if (mode === 'reconcile') return { state: 'unknown' } as const;
         if (
-          intent.taskId !== taskId ||
-          intent.expectedToken !== lifecycleToken ||
-          !actions().includes(intent.kind)
+          !returns.has(intent.taskId) ||
+          intent.expectedToken !== (intent.taskId === taskId ? lifecycleToken : neighbor.token) ||
+          !actions(intent.taskId).includes(intent.kind)
         ) {
           throw new Error('staleTask');
         }
@@ -220,31 +241,50 @@ async function installReturnReasonHost(page: Page, options: Options) {
       };
 
       Object.assign(api, methods, {
-        getTasks: () => (options.archived ? Promise.resolve([]) : getTasks()),
+        async getTasks() {
+          if (options.archived) return [];
+          const tasks = await getTasks();
+          const [task] = tasks;
+          if (!options.withNeighbor || !task) return tasks;
+          return [...tasks, { ...task, id: neighbor.id, title: neighbor.title, isDone: false }];
+        },
         getArchivedTasks: () => (options.archived ? getTasks() : Promise.resolve([])),
         getWeeklyTaskOverview() {
+          const source: WeeklyActionRow['source'] = options.archived ? 'archive' : 'active';
+          const row = {
+            taskId,
+            source,
+            state,
+            lifecycleToken,
+            writeAvailability,
+            availableActions: actions(taskId),
+            deadlineDay: null,
+            deadlineWithTime: null,
+            priority: null,
+            cancellation: null,
+            lastAdjustment,
+            lastReturn: returns.get(taskId) ?? null,
+          };
+          const rows = [row];
+          if (options.withNeighbor) {
+            rows.push({
+              ...row,
+              taskId: neighbor.id,
+              source: 'active',
+              state: 'backlog',
+              lifecycleToken: neighbor.token,
+              availableActions: actions(neighbor.id),
+              lastAdjustment: null,
+              lastReturn: returns.get(neighbor.id) ?? null,
+            });
+          }
           return Promise.resolve({
             version: 1,
             week: currentWeek,
             timeStatus: 'confirmed',
             completeness: { active: true, young: true, old: true },
             writeAvailability,
-            rows: [
-              {
-                taskId,
-                source: options.archived ? 'archive' : 'active',
-                state,
-                lifecycleToken,
-                writeAvailability,
-                availableActions: actions(),
-                deadlineDay: null,
-                deadlineWithTime: null,
-                priority: null,
-                cancellation: null,
-                lastAdjustment,
-                lastReturn,
-              },
-            ],
+            rows,
           });
         },
       });
@@ -258,13 +298,27 @@ async function installReturnReasonHost(page: Page, options: Options) {
           confirmed.set(last.ref.opId, Date.now());
         },
         deliverReturn(fact) {
-          lastReturn = fact;
+          returns.set(taskId, fact);
           lifecycleToken = laterToken;
-          currentNote = undefined;
+          currentNotes.delete(taskId);
         },
       };
     },
-    { options, initialState, currentWeek, returned, startToken, laterToken, taskId } as const,
+    {
+      options,
+      initialState,
+      currentWeek,
+      returned,
+      startToken,
+      laterToken,
+      taskId,
+      neighbor: {
+        id: neighborId,
+        title: neighborTitle,
+        token: neighborToken,
+        lastReturn: neighborReturn,
+      },
+    },
   );
 }
 
