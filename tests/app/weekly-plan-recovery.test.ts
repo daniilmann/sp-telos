@@ -3,11 +3,13 @@ import { createWeeklyTaskDraft, type WeeklyDraftStatus } from '../../src/app/wee
 import { projectWeeklyTaskOverview } from '../../src/app/weekly-task-overview';
 import { createDraftStore } from '../../src/platform/draft-store';
 import type {
+  WeeklyActionRow,
   WeeklyDraftSaveMethod,
   WeeklyIntentReply,
   WeeklyIntentRequest,
   WeeklyPlanIntent,
   WeeklySaveCandidate,
+  WeeklyWeek,
 } from '../../src/platform/weekly-task-api';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 
@@ -61,13 +63,20 @@ const applyCandidate: WeeklyDraftSaveMethod['applyWeeklyTaskSave'] = async (poll
   });
 };
 
-it('continues the same unsent plan after the host confirms its original preconditions', async () => {
+type PlanTarget = { readonly row: WeeklyActionRow; readonly week: WeeklyWeek };
+type DraftModel = ReturnType<typeof createWeeklyTaskDraft> & {
+  overviewChanged?: () => Promise<void>;
+};
+
+function waitingPlan() {
   const db = createFakeDraftDatabase();
   const drafts = createDraftStore(db.factory);
-  const currentPlan = vi.fn<() => { row: typeof row; week: typeof week } | undefined>();
+  const currentPlan = vi
+    .fn<(taskId: string) => PlanTarget | undefined>()
+    .mockReturnValue({ row, week });
   const sendIntent = vi.fn<SendIntent>().mockResolvedValue(accepted);
-  const onStatus = vi.fn();
-  const model = createWeeklyTaskDraft({
+  const onStatus = vi.fn<(status: WeeklyDraftStatus) => void>();
+  const model: DraftModel = createWeeklyTaskDraft({
     drafts,
     currentPlan,
     sendIntent,
@@ -75,24 +84,122 @@ it('continues the same unsent plan after the host confirms its original precondi
     readSaveState: vi.fn().mockResolvedValue({ state: 'pending', sync: 'offline' }),
     applyWeeklyTaskSave: vi.fn(),
   });
-  const planning = model.plan(row, week);
-  await vi.waitFor(() => {
-    expect(db.mutations[0]?.pendingKeys).toEqual([key]);
-  });
-  db.mutations[0]!.succeedRequest();
-  db.mutations[0]!.complete();
-  await planning;
-  const stored = await drafts.read(key);
-  expect(sendIntent).not.toHaveBeenCalled();
-  expect(onStatus).toHaveBeenLastCalledWith({ taskId: row.taskId, state: 'waiting' });
 
-  currentPlan.mockReturnValue({ row, week });
-  await model.plan(row, week);
-  expect(sendIntent).toHaveBeenCalledExactlyOnceWith({
+  function publish(target: PlanTarget) {
+    currentPlan.mockReturnValue(target);
+    // This future notification has no effect on the RED baseline.
+    return model.overviewChanged?.();
+  }
+
+  async function mutation(index: number) {
+    await vi.waitFor(() => {
+      expect(db.mutations[index]?.pendingKeys).toEqual([key]);
+    });
+    return db.mutations[index]!;
+  }
+
+  async function beginPlanAtBoundary() {
+    const planning = model.plan(row, week);
+    const write = await mutation(0);
+    currentPlan.mockReturnValue(undefined);
+    write.succeedRequest();
+    expect(sendIntent).not.toHaveBeenCalled();
+    return { planning, write };
+  }
+
+  async function waitingDraft() {
+    const { planning, write } = await beginPlanAtBoundary();
+    write.complete();
+    await planning;
+    expect(sendIntent).not.toHaveBeenCalled();
+    expect(onStatus).toHaveBeenLastCalledWith({ taskId: row.taskId, state: 'waiting' });
+    const stored = (await drafts.read(key)).value;
+    expect(stored?.fields.intent).toMatchObject({
+      kind: 'plan',
+      taskId: row.taskId,
+      expectedToken: row.lifecycleToken,
+      week,
+    });
+    return stored!;
+  }
+
+  return { db, drafts, model, sendIntent, publish, mutation, beginPlanAtBoundary, waitingDraft };
+}
+
+it('continues the same unsent plan after the host confirms its original preconditions', async () => {
+  const f = waitingPlan();
+  const stored = await f.waitingDraft();
+
+  await Promise.all([f.publish({ row, week }), f.publish({ row, week })]);
+
+  expect(f.sendIntent).toHaveBeenCalledExactlyOnceWith({
     mode: 'submit',
-    intent: stored.value?.fields.intent,
+    intent: stored.fields.intent,
   });
-  expect(db.mutations).toHaveLength(1);
+  expect(f.db.mutations).toHaveLength(1);
+});
+
+it('uses the first click when the overview becomes ready before the draft commit', async () => {
+  const f = waitingPlan();
+  const { planning, write } = await f.beginPlanAtBoundary();
+  const fresh = [f.publish({ row, week }), f.publish({ row, week })];
+  expect(f.sendIntent).not.toHaveBeenCalled();
+  write.complete();
+  await Promise.all([planning, ...fresh]);
+
+  const stored = (await f.drafts.read(key)).value;
+  expect(f.sendIntent).toHaveBeenCalledExactlyOnceWith({
+    mode: 'submit',
+    intent: stored?.fields.intent,
+  });
+  expect(f.db.mutations).toHaveLength(1);
+});
+
+it.each([
+  {
+    changed: 'week',
+    target: {
+      row,
+      week: {
+        ...week,
+        startUtc: week.endUtc,
+        endUtc: Date.parse('2026-12-13T21:00:00Z'),
+        endDate: '2026-12-13',
+      },
+    },
+  },
+  { changed: 'lifecycle', target: { row: { ...row, lifecycleToken: 'changed' }, week } },
+])('requires a new click when the $changed changes during the wait', async ({ target }) => {
+  const f = waitingPlan();
+  const stored = await f.waitingDraft();
+  await f.publish(target);
+  expect(f.sendIntent).not.toHaveBeenCalled();
+  expect(f.db.mutations).toHaveLength(1);
+
+  const replacement = f.model.plan(target.row, target.week);
+  const write = await f.mutation(1);
+  write.succeedRequest();
+  write.complete();
+  await replacement;
+  expect(f.sendIntent).toHaveBeenCalledTimes(1);
+  const request = f.sendIntent.mock.calls[0]![0];
+  expect(request).toMatchObject({
+    mode: 'submit',
+    intent: { taskId: row.taskId, expectedToken: target.row.lifecycleToken, week: target.week },
+  });
+  expect(stored.fields.intent).not.toMatchObject({ requestId: request.intent.requestId });
+});
+
+it('does not resume a waiting plan after leaving the overview', async () => {
+  const f = waitingPlan();
+  const stored = await f.waitingDraft();
+  f.model.suspend();
+
+  await f.publish({ row, week });
+
+  expect(f.sendIntent).not.toHaveBeenCalled();
+  expect(f.db.mutations).toHaveLength(1);
+  expect((await f.drafts.read(key)).value).toEqual(stored);
 });
 
 it('keeps the known cancellation reason and marks a native cancellation without one', () => {
