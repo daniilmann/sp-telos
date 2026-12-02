@@ -27,7 +27,7 @@ export interface WeeklyCommands extends WeeklyArchiveRestoreCommands {
   readonly inputErrors: ReadonlySet<string>;
   readonly parkedReasons: ReadonlyMap<string, readonly ReturnReasonInput[]>;
   select(taskId: string, kind: Action, token: string): void;
-  selectReturnReason(taskId: string, assignmentId: string, token: string): void;
+  selectReturnReason(taskId: string, assignmentId: string, token: string): Promise<boolean>;
   edit(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Row['draft']): void;
   apply(taskId: string, input: WeeklyReasonInput, token: string, draft?: Row['draft']): void;
   setPriority(taskId: string, priority: WeeklyPriority, token: string, priorityToken: string): void;
@@ -150,11 +150,13 @@ export function WeeklyTaskActions({
   weeklyCommands,
   actionsAvailable,
   draftsPending,
+  returnReasonLoading,
   priorityLoading,
 }: WeeklyActions & {
   readonly row: Row;
   readonly actionsAvailable?: boolean;
   readonly draftsPending?: boolean;
+  readonly returnReasonLoading?: boolean;
   readonly priorityLoading: boolean;
 }) {
   const { status } = weeklyStatuses.get(row.id) ?? {};
@@ -181,7 +183,7 @@ export function WeeklyTaskActions({
         commands={weeklyCommands}
         input={input}
         mayStart={mayStart}
-        draftsPending={draftsPending}
+        loading={returnReasonLoading}
       />
       <PriorityField
         row={row}

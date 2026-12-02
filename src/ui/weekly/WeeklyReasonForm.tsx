@@ -3,6 +3,7 @@ import { canSetReturnReason, weeklyReasonError } from '../../app/weekly-task-com
 import {
   parkedReturnReasons,
   parkReturnReason,
+  type ReturnReasonInput,
   type WeeklyReasonInput,
 } from '../../app/weekly-task-input';
 import type { WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
@@ -86,27 +87,23 @@ export function ReturnReason({
   commands,
   input,
   mayStart,
-  draftsPending,
+  loading,
 }: {
   readonly row: Row;
   readonly actionRow: Row['actionRow'];
   readonly commands: WeeklyCommands | undefined;
   readonly input: WeeklyReasonInput | undefined;
   readonly mayStart: boolean;
-  readonly draftsPending: boolean | undefined;
+  readonly loading: boolean | undefined;
 }) {
-  const [dismissed, setDismissed] = useState<string>();
   const { id, lastReturn, draft } = row;
   const selected = input?.kind === 'setReturnReason' ? input : undefined;
-  const shown = selected?.id === dismissed ? undefined : selected;
-  const matches = shown && shown.assignmentId === lastReturn?.assignmentId;
-  const token = actionRow?.lifecycleToken;
-  const isCurrent = matches && shown.expectedToken === token;
-  const parked = parkReturnReason(
-    commands?.parkedReasons.get(id) ?? parkedReturnReasons(draft),
-    shown ? undefined : selected,
-    shown,
-  );
+  const parked = commands?.parkedReasons.get(id) ?? parkedReturnReasons(draft);
+  const writable = lastReturn && canSetReturnReason(actionRow, lastReturn);
+  const choose =
+    commands && !loading && writable
+      ? () => commands.selectReturnReason(id, lastReturn.assignmentId, actionRow.lifecycleToken)
+      : undefined;
   return (
     <>
       {lastReturn && (
@@ -120,21 +117,57 @@ export function ReturnReason({
           {lastReturn.reason && <> · {lastReturn.reason}</>}
         </p>
       )}
-      {commands &&
-        !draftsPending &&
-        lastReturn &&
-        canSetReturnReason(actionRow, lastReturn) &&
-        !isCurrent && (
-          <button
-            type="button"
-            onClick={() => {
-              setDismissed(undefined);
-              commands.selectReturnReason(id, lastReturn.assignmentId, actionRow.lifecycleToken);
-            }}
-          >
-            {lastReturn.reason ? 'Изменить причину возврата' : 'Указать причину возврата'}
-          </button>
-        )}
+      {(choose || (commands && selected) || parked.length > 0) && (
+        <ReturnReasonEditor
+          row={row}
+          commands={commands}
+          selected={selected}
+          parked={parked}
+          choose={choose}
+          token={actionRow?.lifecycleToken}
+          mayApply={Boolean(writable && mayStart)}
+        />
+      )}
+    </>
+  );
+}
+
+function ReturnReasonEditor({
+  row,
+  commands,
+  selected,
+  parked,
+  choose,
+  token,
+  mayApply,
+}: {
+  readonly row: Row;
+  readonly commands: WeeklyCommands | undefined;
+  readonly selected: ReturnReasonInput | undefined;
+  readonly parked: readonly ReturnReasonInput[];
+  readonly choose: (() => Promise<boolean>) | undefined;
+  readonly token: string | undefined;
+  readonly mayApply: boolean;
+}) {
+  const [dismissed, setDismissed] = useState<string>();
+  const { id, lastReturn, draft } = row;
+  const shown = selected?.id === dismissed ? undefined : selected;
+  const matches = shown && shown.assignmentId === lastReturn?.assignmentId;
+  const isCurrent = matches && shown.expectedToken === token;
+  return (
+    <>
+      {choose && !isCurrent && (
+        <button
+          type="button"
+          onClick={() => {
+            void choose().then((opened) => {
+              if (opened) setDismissed(undefined);
+            });
+          }}
+        >
+          {lastReturn?.reason ? 'Изменить причину возврата' : 'Указать причину возврата'}
+        </button>
+      )}
       {commands && shown && (
         <ReasonForm
           taskId={id}
@@ -143,21 +176,23 @@ export function ReturnReason({
           draft={draft}
           token={token}
           returnChanged={!matches || (token !== undefined && !isCurrent)}
-          canApply={Boolean(isCurrent && canSetReturnReason(actionRow, lastReturn) && mayStart)}
+          canApply={Boolean(isCurrent && mayApply)}
           close={() => {
             setDismissed(shown.id);
           }}
         />
       )}
-      {parked.map(({ assignmentId, endDate, reason }) => (
-        <details key={assignmentId}>
-          <summary>Черновик причины возврата за {endDate}</summary>
-          <label>
-            Причина возврата за {endDate}
-            <textarea readOnly value={reason} />
-          </label>
-        </details>
-      ))}
+      {parkReturnReason(parked, shown ? undefined : selected, shown).map(
+        ({ assignmentId, endDate, reason }) => (
+          <details key={assignmentId}>
+            <summary>Черновик причины возврата за {endDate}</summary>
+            <label>
+              Причина возврата за {endDate}
+              <textarea readOnly value={reason} />
+            </label>
+          </details>
+        ),
+      )}
     </>
   );
 }

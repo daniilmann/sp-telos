@@ -113,6 +113,7 @@ export interface WeeklyTaskOverviewView {
   readonly readError?: string;
   readonly draftError?: string;
   readonly draftsPending?: true;
+  readonly draftsRefreshing?: true;
   readonly priorityDraftsLoading?: ReadonlySet<string>;
   readonly detachedReasons?: readonly {
     readonly taskId: string;
@@ -333,6 +334,7 @@ export function createWeeklyTaskOverview({
   let displayed: WeeklyTaskOverviewView | undefined;
   let candidates: WeeklyTaskOverviewView['groups'] = emptyGroups();
   let observed = new Map<string, Draft>();
+  let draftsLoaded = false;
 
   return {
     async refresh(): Promise<void> {
@@ -358,6 +360,7 @@ export function createWeeklyTaskOverview({
 
       if (hostView.legacyRows) {
         candidates = emptyGroups();
+        draftsLoaded = false;
         show(hostView);
         return;
       }
@@ -382,6 +385,7 @@ export function createWeeklyTaskOverview({
         show({
           ...withWeeklyDrafts(hostView, candidates, visibleDrafts),
           draftsPending: true,
+          ...(draftsLoaded && { draftsRefreshing: true }),
           ...(priorityDraftsLoading.size > 0 && { priorityDraftsLoading }),
         });
       };
@@ -400,6 +404,7 @@ export function createWeeklyTaskOverview({
       });
       if (!isCurrent()) return;
       observed = refreshedDrafts;
+      draftsLoaded ||= !failed;
       show({
         ...withWeeklyDrafts(hostView, candidates, observed),
         ...(failed && { draftError, draftsPending: true }),

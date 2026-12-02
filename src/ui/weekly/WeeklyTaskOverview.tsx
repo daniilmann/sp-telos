@@ -10,6 +10,7 @@ export type { WeeklyActions } from './WeeklyTaskActions';
 interface TaskActions extends WeeklyActions {
   readonly actionsAvailable?: boolean;
   readonly draftsPending?: boolean;
+  readonly returnReasonLoading?: boolean;
   readonly priorityDraftsLoading?: ReadonlySet<string> | undefined;
   readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
@@ -147,6 +148,7 @@ export function WeeklyTaskOverview({
     planWeekly,
     actionsAvailable,
     draftsPending: !!view?.draftsPending,
+    returnReasonLoading: !!view?.draftsPending && !view.draftsRefreshing,
     priorityDraftsLoading: view?.priorityDraftsLoading,
   };
   return (

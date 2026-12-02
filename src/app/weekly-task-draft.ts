@@ -327,6 +327,33 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
     await Promise.all(resumed);
   }
 
+  function selectReturnReason(target: WeeklyTarget, assignmentId: string): Promise<boolean> {
+    const { row, lastReturn } = target;
+    if (closed || lastReturn?.assignmentId !== assignmentId || !canSetReturnReason(row, lastReturn))
+      return Promise.resolve(false);
+    const { taskId, lifecycleToken } = row;
+    return writeDraft(taskId, async () => {
+      // The selected row can read its own draft while the overview lists drafts.
+      const key = weeklyDraftKey(taskId);
+      await drafts.waitForWeeklyRemoval(key);
+      const { failed, value } = await drafts
+        .read(key)
+        .catch(() => ({ failed: true, value: undefined }));
+      const current = currentPlan ? currentPlan(taskId) : target;
+      const fact = current?.lastReturn;
+      if (
+        closed ||
+        failed ||
+        current?.row.lifecycleToken !== lifecycleToken ||
+        fact?.assignmentId !== assignmentId ||
+        !canSetReturnReason(current.row, fact)
+      )
+        return false;
+      inputs.open(taskId, 'setReturnReason', lifecycleToken, value, fact);
+      return true;
+    });
+  }
+
   return {
     plan(row: WeeklyActionRow, week: WeeklyWeek): Promise<void> {
       return canAct(row, 'plan')
@@ -359,16 +386,7 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
     editReason(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Draft) {
       if (!closed) return inputs.edit(taskId, input, reason, draft);
     },
-    selectReturnReason(target: WeeklyTarget, assignmentId: string, draft?: Draft) {
-      const { row, lastReturn } = target;
-      if (
-        closed ||
-        lastReturn?.assignmentId !== assignmentId ||
-        !canSetReturnReason(row, lastReturn)
-      )
-        return;
-      inputs.open(row.taskId, 'setReturnReason', row.lifecycleToken, draft, lastReturn);
-    },
+    selectReturnReason,
     applyReason(target: WeeklyTarget, input: WeeklyReasonInput, draft?: Draft) {
       const { row, lastReturn } = target;
       const matches =
