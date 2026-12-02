@@ -3,6 +3,7 @@ import type {
   AssistantDraftDocumentPort,
   AssistantDraftResponse,
 } from '../../src/app/assistant-drafts';
+import { incompleteKrProjection } from '../../src/core/assistant-kr-projection';
 import { createDraftStore } from '../../src/platform/draft-store';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 
@@ -66,6 +67,15 @@ it('reports a missing assistant draft after a successful read of an empty databa
   expect(f.database.openNames).toEqual([databaseName]);
   expect(f.rows().size).toBe(0);
   expect(response).toStrictEqual({ status: 'missing' });
+});
+
+it('returns a serializable empty M7 projection when the document has no KR host', async () => {
+  const document = await fixture().openDocument();
+  const response = await document({
+    operation: 'kr-read-history',
+    scope: { ...scope, lineId: 'line' },
+  });
+  expect(structuredClone(response)).toEqual({ revision: null, projection: incompleteKrProjection });
 });
 
 it('reports an IndexedDB read failure and restores the same committed input after recovery', async () => {

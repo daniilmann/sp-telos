@@ -1,10 +1,5 @@
-import { incompleteKrProjection } from '../core/assistant-kr-projection';
-import {
-  incompleteProtectedKr,
-  readLiveProtectedKr,
-  type ProtectedKrRead,
-  type ProtectedKrReadPort,
-} from './assistant-kr-read';
+import { incompleteKrProjection, type KrProjection } from '../core/assistant-kr-projection';
+import { readLiveProtectedKr, type ProtectedKrReadPort } from './assistant-kr-read';
 import { createAssistantKrCoordinator, type AssistantKrScope } from '../app/assistant-kr-proposals';
 import type {
   AssistantDecisionInput,
@@ -61,13 +56,25 @@ interface AssistantKrResponses {
   readonly 'kr-prepare-decision': AssistantPreparedDecision | undefined;
   readonly 'kr-append-decision': boolean;
   readonly 'kr-read-measurement-snapshot': AssistantKrSnapshot | undefined;
-  readonly 'kr-read-history': ProtectedKrRead;
+  readonly 'kr-read-history': AssistantKrHistory;
   readonly 'kr-read-proposal': AssistantKrProposalState | undefined;
 }
 
 export type AssistantKrDocumentResponse<
   Request extends AssistantKrDocumentRequest = AssistantKrDocumentRequest,
 > = AssistantKrResponses[Request['operation']];
+
+// Main must still match the response to the request's scope and its current
+// local revision before displaying it, with invalidation preceding a new display.
+export interface AssistantKrHistory {
+  readonly revision: string | null;
+  readonly projection: KrProjection;
+}
+
+export const incompleteAssistantKrHistory: AssistantKrHistory = {
+  revision: null,
+  projection: incompleteKrProjection,
+};
 
 export function connectAssistantKr(
   host: AssistantKrHostPort,
@@ -110,6 +117,32 @@ export function connectAssistantKr(
     newId: () => crypto.randomUUID(),
   });
 
+  async function readHistory(scope: AssistantKrScope, proposalId: string | undefined) {
+    const protection = host.protection;
+    const scopeBeforeRead = getVerifiedScope();
+    if (
+      !protection ||
+      !scopeBeforeRead ||
+      scopeBeforeRead.lineId !== scope.lineId ||
+      scopeBeforeRead.profileId !== scope.profileId ||
+      scopeBeforeRead.generation !== scope.generation
+    )
+      return incompleteAssistantKrHistory;
+    const { revision, read } = await readLiveProtectedKr(protection, scope.lineId);
+    if (getVerifiedScope() !== scopeBeforeRead) return incompleteAssistantKrHistory;
+    const projection = read();
+    if (projection === incompleteKrProjection) return incompleteAssistantKrHistory;
+    if (proposalId === undefined) return { revision, projection };
+    return {
+      revision,
+      projection: {
+        incomplete: projection.incomplete,
+        history: projection.history.filter((row) => row.proposalId === proposalId),
+        measurements: projection.measurements.filter((fact) => fact.proposalId === proposalId),
+      },
+    };
+  }
+
   return (request: AssistantKrDocumentRequest): Promise<AssistantKrDocumentResponse> => {
     const { scope } = request;
     switch (request.operation) {
@@ -123,35 +156,8 @@ export function connectAssistantKr(
         return coordinator.appendDecision(scope, request.prepared);
       case 'kr-read-measurement-snapshot':
         return coordinator.readMeasurementSnapshot(scope, request.krRef);
-      case 'kr-read-history': {
-        const protection = host.protection;
-        const scopeBeforeRead = getVerifiedScope();
-        if (
-          !protection ||
-          !scopeBeforeRead ||
-          scopeBeforeRead.lineId !== scope.lineId ||
-          scopeBeforeRead.profileId !== scope.profileId ||
-          scopeBeforeRead.generation !== scope.generation
-        )
-          return Promise.resolve(incompleteProtectedKr);
-        const { proposalId } = request;
-        return readLiveProtectedKr(protection, scope.lineId).then(({ revision, read }) => ({
-          revision,
-          read() {
-            if (getVerifiedScope() !== scopeBeforeRead) return incompleteKrProjection;
-            const projection = read();
-            if (proposalId === undefined || projection === incompleteKrProjection)
-              return projection;
-            return {
-              ...projection,
-              history: projection.history.filter((row) => row.proposalId === proposalId),
-              measurements: projection.measurements.filter(
-                (fact) => fact.proposalId === proposalId,
-              ),
-            };
-          },
-        }));
-      }
+      case 'kr-read-history':
+        return readHistory(scope, request.proposalId);
       case 'kr-read-proposal':
         return coordinator.readProposalState(scope, request.proposalId);
     }
