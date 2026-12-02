@@ -191,11 +191,12 @@ export function projectWeeklyTaskOverview(
   };
 }
 
-function withWeeklyDrafts(
+function draftCandidates(
   view: WeeklyTaskOverviewView,
-  previous: WeeklyTaskOverviewView | undefined,
-  observed: ReadonlyMap<string, Draft>,
-): WeeklyTaskOverviewView {
+  previous: WeeklyTaskOverviewView['groups'],
+): WeeklyTaskOverviewView['groups'] {
+  if (view.activeComplete && view.archiveComplete) return view.groups;
+
   const groups = emptyGroups();
   const freshIds = new Set(
     Object.values(view.groups)
@@ -203,18 +204,29 @@ function withWeeklyDrafts(
       .map(({ id }) => id),
   );
   for (const state of weeklyStates) {
-    groups[state] = view.groups[state].map((row) => {
-      const draft = observed.get(row.id);
-      return draft ? { ...row, draft } : row;
-    });
-
-    for (const row of previous?.groups[state] ?? []) {
+    groups[state] = [...view.groups[state]];
+    for (const row of previous[state]) {
       const complete = row.archived ? view.archiveComplete : view.activeComplete;
-      const draft = observed.get(row.id);
-      if (!complete && draft && !freshIds.has(row.id)) {
-        groups[state].push({ ...row, draft, stale: true });
+      if (!complete && !freshIds.has(row.id)) {
+        groups[state].push({ ...row, stale: true });
       }
     }
+  }
+  return groups;
+}
+
+function withWeeklyDrafts(
+  view: WeeklyTaskOverviewView,
+  candidates: WeeklyTaskOverviewView['groups'],
+  observed: ReadonlyMap<string, Draft>,
+): WeeklyTaskOverviewView {
+  const groups = emptyGroups();
+  for (const state of weeklyStates) {
+    groups[state] = candidates[state].flatMap((row) => {
+      const draft = observed.get(row.id);
+      if (draft) return [{ ...row, draft }];
+      return row.stale ? [] : [row];
+    });
   }
   return { ...view, groups };
 }
@@ -242,7 +254,7 @@ async function observeDraft(
 }
 
 async function readDrafts(
-  view: WeeklyTaskOverviewView,
+  candidates: WeeklyTaskOverviewView['groups'],
   drafts: OverviewDrafts,
   observed: Map<string, Draft>,
   isCurrent: () => boolean,
@@ -261,7 +273,7 @@ async function readDrafts(
       if (!keys.has(weeklyDraftKey(id))) observed.delete(id);
     }
   }
-  const rowsWithDrafts = Object.values(view.groups)
+  const rowsWithDrafts = Object.values(candidates)
     .flat()
     .filter(({ id }) => keys.has(weeklyDraftKey(id)));
   const failures = await Promise.all(
@@ -279,7 +291,8 @@ export function createWeeklyTaskOverview({
   let generation = 0;
   let closed = false;
   let displayed: WeeklyTaskOverviewView | undefined;
-  const observed = new Map<string, Draft>();
+  let candidates: WeeklyTaskOverviewView['groups'] = emptyGroups();
+  let observed = new Map<string, Draft>();
 
   return {
     async refresh(): Promise<void> {
@@ -304,18 +317,21 @@ export function createWeeklyTaskOverview({
       }
 
       if (hostView.legacyRows) {
+        candidates = emptyGroups();
         show(hostView);
         return;
       }
 
-      const previous = displayed;
-      const initial = withWeeklyDrafts(hostView, previous, observed);
-      show(initial);
+      // Remember host rows even when their draft reads are still pending.
+      candidates = draftCandidates(hostView, candidates);
+      show(withWeeklyDrafts(hostView, candidates, observed));
       if (!isCurrent()) return;
-      const failed = await readDrafts(initial, drafts, observed, isCurrent);
+      const refreshedDrafts = new Map(observed);
+      const failed = await readDrafts(candidates, drafts, refreshedDrafts, isCurrent);
       if (!isCurrent()) return;
+      observed = refreshedDrafts;
       show({
-        ...withWeeklyDrafts(hostView, previous, observed),
+        ...withWeeklyDrafts(hostView, candidates, observed),
         ...(failed && { draftError }),
       });
     },
