@@ -1,61 +1,42 @@
 import { reviseKr } from '../../src/core/goals';
 import { isPlan } from '../../src/core/plan';
 import { KR_VALUE_PREFIX, MODEL_VERSION } from '../../src/core/records';
-import {
-  expectBytes,
-  field,
-  keys,
-  ready,
-  reopen,
-  seed,
-  seedGoals,
-  titles,
-  version,
-  type Write,
-} from './initiative-task.fixtures';
-import {
-  annual,
-  button,
-  committedWrite,
-  deviceId,
-  draft,
-  draftKeys,
-  form,
-  load,
-  makePlan,
-  pair,
-  pauseDraft,
-  planInIframe,
-  pull,
-  receipt,
-  setOffline,
-  status,
-  sync,
-  watchUploads,
-} from './save-confirmation.fixtures';
+import * as records from './initiative-task.fixtures';
+import { readOnlyJourney } from './quarter-review.fixtures';
+import * as host from './save-confirmation.fixtures';
 import { expect, exportAndImport, test, type Stand, type StandProfile } from './stand';
 
-const title = titles.kr[0]!;
-const otherTitle = titles.kr[1]!;
+const title = records.titles.kr[0]!;
+const otherTitle = records.titles.kr[1]!;
 const reason = 'End of the pilot';
 const observation = 'Проверка стала частью еженедельного обзора';
 const unconfirmed = 'Сохранение не подтверждено';
 const removeInput = 'Снять неподтверждённый ввод';
-const input = ({ frame }: StandProfile) => field(frame, 'Фактическое значение');
+const input = ({ frame }: StandProfile) => records.field(frame, 'Фактическое значение');
 
-function verOf(write: Write) {
-  const { ver } = version(write);
+function verOf(write: records.Write) {
+  const { ver } = records.version(write);
   if (typeof ver !== 'string') throw new Error('Expected a record version');
   return ver;
 }
 
-async function setup(stand: Stand) {
-  const { a, b } = await pair(stand);
-  await Promise.all([ready(a), ready(b)]);
-  const [author, reader] = await Promise.all([deviceId(a.page), deviceId(b.page)]);
+async function setup(stand: Stand, quarter?: string) {
+  const { a, b } = await host.pair(stand);
+  await Promise.all([records.ready(a), records.ready(b)]);
+  const [author, reader] = await Promise.all([host.deviceId(a.page), host.deviceId(b.page)]);
   expect([author, reader]).toEqual([expect.any(String), expect.any(String)]);
   expect(reader).not.toBe(author);
-  const goals = await seedGoals(a);
+  const goals = await records.seedGoals(a);
+  let objective = goals.writes.find((write) => write.key === goals.objective)!;
+  if (quarter) {
+    const { record } = records.version(objective);
+    if (!('kind' in record) || record.kind !== 'objective')
+      throw new Error('Expected an Objective');
+    const [updated] = await records.seed(a, [
+      { key: objective.key, base: verOf(objective), record: { ...record, quarter } },
+    ]);
+    objective = updated!;
+  }
   const key = goals.kr[0]!;
   const original = goals.writes.find((write) => write.key === key)!;
   const previous = {
@@ -70,35 +51,32 @@ async function setup(stand: Stand) {
     dataSource: 'Pilot audit',
     history: [],
   } as const;
-  const [closed] = await seed(a, [{ key, base: verOf(original), record: previous }]);
+  const [closed] = await records.seed(a, [{ key, base: verOf(original), record: previous }]);
   const revision = reviseKr(
     previous,
     { ...previous, statement: title, target: '80%' },
     'Expanded pilot scope',
   );
   if (!revision.ok) throw new Error('Invalid fixture KR revision');
-  const plan = makePlan([{ key, base: verOf(closed!), record: revision.value }]);
-  await planInIframe(form(a), { ...plan, origin: 'kr-revision' });
+  const plan = host.makePlan([{ key, base: verOf(closed!), record: revision.value }]);
+  await host.planInIframe(host.form(a), { ...plan, origin: 'kr-revision' });
   const kr = plan.writes[0]!;
-  await sync(form(a));
-  await pull(b, kr.key, kr.value);
-  await Promise.all([reopen(stand, a), reopen(stand, b)]);
+  await host.sync(host.form(a));
+  await host.pull(b, kr.key, kr.value);
+  await Promise.all([records.reopen(stand, a), records.reopen(stand, b)]);
   await test.step('Both devices can open the existing closed KR card', async () => {
     await Promise.all([openClosedKr(a), openClosedKr(b)]);
   });
-  await test.step('The existing card exposes the new measurement input', async () => {
-    for (const profile of [a, b]) {
-      await expect(input(profile)).toBeEditable();
-    }
-  });
-  return { a, b, kr };
+  await expect(input(a)).toBeEditable();
+  await expect(input(b)).toBeEditable();
+  return { a, b, kr, objective };
 }
 
 async function openClosedKr(profile: StandProfile) {
-  await button(profile.frame, title).click();
+  await host.button(profile.frame, title).click();
   const { frame } = profile;
   await expect(frame.getByRole('heading', { name: title, exact: true })).toBeVisible();
-  await expect(button(frame, 'Пересмотреть результат')).toBeEnabled();
+  await expect(host.button(frame, 'Пересмотреть результат')).toBeEnabled();
   await expect(
     frame.getByText('Закрыто · Не достигнуто. ' + reason, { exact: true }),
   ).toBeVisible();
@@ -107,7 +85,7 @@ async function openClosedKr(profile: StandProfile) {
     ['Целевое значение', '80%'],
     ['Источник данных', 'Pilot audit'],
   ] as const) {
-    await expect(field(frame, label)).toHaveValue(value);
+    await expect(records.field(frame, label)).toHaveValue(value);
   }
   const history = frame.getByText('История пересмотров', { exact: true });
   await history.click();
@@ -119,8 +97,8 @@ async function openClosedKr(profile: StandProfile) {
 }
 
 async function backToList({ frame }: StandProfile) {
-  await button(frame, 'К списку').click();
-  await expect(frame.getByRole('heading', { name: annual, exact: true })).toBeVisible();
+  await host.button(frame, 'К списку').click();
+  await expect(frame.getByRole('heading', { name: host.annual, exact: true })).toBeVisible();
 }
 
 async function observeApply(profile: StandProfile) {
@@ -156,10 +134,15 @@ async function observeApply(profile: StandProfile) {
 
 type ApplyLog = Awaited<ReturnType<typeof observeApply>>;
 
-async function submitMeasurement(profile: StandProfile, log: ApplyLog, kr: Write, value: string) {
+async function submitMeasurement(
+  profile: StandProfile,
+  log: ApplyLog,
+  kr: records.Write,
+  value: string,
+) {
   const count = (await log.jsonValue()).requests.length;
   await expect(input(profile)).toHaveValue(value);
-  const submit = button(profile.frame, 'Внести');
+  const submit = host.button(profile.frame, 'Внести');
   const dismiss = profile.page.locator('mat-snack-bar-container button.close:visible');
   await expect(async () => {
     await submit.click({ trial: true, timeout: 1_000 }).catch(async (blocked: unknown) => {
@@ -182,21 +165,21 @@ async function submitMeasurement(profile: StandProfile, log: ApplyLog, kr: Write
   const write = plan.writes[0]!;
   expect(write.key.startsWith(KR_VALUE_PREFIX)).toBe(true);
   expect(write.base).toBe('absent');
-  expect(version(write)).toMatchObject({
+  expect(records.version(write)).toMatchObject({
     v: MODEL_VERSION,
     record: { kind: 'kr-value', krKey: kr.key, value },
   });
-  await expect.poll(() => load(form(profile), write.key)).toBe(write.value);
-  return { plan, write, operation: await committedWrite(profile, write) };
+  await expect.poll(() => host.load(host.form(profile), write.key)).toBe(write.value);
+  return { plan, write, operation: await host.committedWrite(profile, write) };
 }
 
-async function expectFacts(profile: StandProfile, facts: readonly Write[]) {
+async function expectFacts(profile: StandProfile, facts: readonly records.Write[]) {
   await expect
-    .poll(() => keys(profile, KR_VALUE_PREFIX))
+    .poll(() => records.keys(profile, KR_VALUE_PREFIX))
     .toEqual(facts.map(({ key }) => key).sort((left, right) => left.localeCompare(right)));
-  await expectBytes(profile, facts);
+  await records.expectBytes(profile, facts);
   const values = facts.map((write) => {
-    const { record } = version(write);
+    const { record } = records.version(write);
     if (!('kind' in record) || record.kind !== 'kr-value') throw new Error('Expected a KR fact');
     return record.value;
   });
@@ -210,36 +193,36 @@ async function expectFacts(profile: StandProfile, facts: readonly Write[]) {
 
 async function onlyFactDraft(profile: StandProfile, except?: string) {
   const readKeys = async () =>
-    (await draftKeys(form(profile)))?.filter(
+    (await host.draftKeys(host.form(profile)))?.filter(
       (key): key is string =>
         typeof key === 'string' && key.startsWith(KR_VALUE_PREFIX) && key !== except,
     );
   await expect.poll(readKeys).toHaveLength(1);
   const key = (await readKeys())![0]!;
-  return { key, value: (await draft(form(profile), key))! };
+  return { key, value: (await host.draft(host.form(profile), key))! };
 }
 
 test('Record measurements and read them on two devices', async ({ stand }) => {
   const { a, b, kr } = await setup(stand);
   const logA = await observeApply(a);
   const logB = await observeApply(b);
-  const uploadsA = watchUploads(a.context);
-  const uploadsB = watchUploads(b.context);
+  const uploadsA = host.watchUploads(a.context);
+  const uploadsB = host.watchUploads(b.context);
 
   const zero =
     await test.step('Deliver zero to the open card without replacing its draft', async () => {
       await input(b).fill(observation);
       const pending = await onlyFactDraft(b);
       expect(pending.value.fields).toMatchObject({ krKey: kr.key, value: observation });
-      expect(await keys(b, KR_VALUE_PREFIX)).toEqual([]);
+      expect(await records.keys(b, KR_VALUE_PREFIX)).toEqual([]);
       await input(a).fill('0');
       const { write, operation } = await submitMeasurement(a, logA, kr, '0');
-      await sync(form(a));
+      await host.sync(host.form(a));
       await uploadsA.accepted(operation);
-      await pull(b, write.key, write.value);
+      await host.pull(b, write.key, write.value);
       await expectFacts(b, [write]);
       await expect(input(b)).toHaveValue(observation);
-      expect(await draft(form(b), pending.key)).toEqual(pending.value);
+      expect(await host.draft(host.form(b), pending.key)).toEqual(pending.value);
       return write;
     });
 
@@ -249,13 +232,13 @@ test('Record measurements and read them on two devices', async ({ stand }) => {
       if (i > 0) await input(b).fill(observation);
       const { write, operation } = await submitMeasurement(b, logB, kr, observation);
       expect(facts.map(({ key }) => key)).not.toContain(write.key);
-      await sync(form(b));
+      await host.sync(host.form(b));
       await uploadsB.accepted(operation);
       await expect
-        .poll(async () => (await status(form(b), [write.key])).keys[write.key])
-        .toEqual(receipt(write.value));
-      await expect.poll(() => draft(form(b), write.key)).toBeUndefined();
-      await pull(a, write.key, write.value);
+        .poll(async () => (await host.status(host.form(b), [write.key])).keys[write.key])
+        .toEqual(host.receipt(write.value));
+      await expect.poll(() => host.draft(host.form(b), write.key)).toBeUndefined();
+      await host.pull(a, write.key, write.value);
       facts.push(write);
       await Promise.all([expectFacts(a, facts), expectFacts(b, facts)]);
     }
@@ -263,10 +246,10 @@ test('Record measurements and read them on two devices', async ({ stand }) => {
 
   await test.step('Reopening shows the three exact facts and the unchanged closed KR', async () => {
     for (const profile of [a, b]) {
-      await reopen(stand, profile);
+      await records.reopen(stand, profile);
       await openClosedKr(profile);
       await expectFacts(profile, facts);
-      await expectBytes(profile, [kr]);
+      await records.expectBytes(profile, [kr]);
     }
   });
 });
@@ -298,7 +281,7 @@ function readFactOperationIds(prefix: string) {
 
 async function waitForUnconfirmed({ frame }: StandProfile) {
   await expect(frame.getByText(unconfirmed, { exact: true })).toBeVisible({ timeout: 35_000 });
-  await expect(button(frame, 'Повторить')).toBeEnabled();
+  await expect(host.button(frame, 'Повторить')).toBeEnabled();
 }
 
 async function handleImportConflict({ page }: StandProfile) {
@@ -316,54 +299,68 @@ async function handleImportConflict({ page }: StandProfile) {
 test('Keep a visible measurement unconfirmed when its receipt is unavailable', async ({
   stand,
 }) => {
-  const { a, b, kr } = await setup(stand);
-  const uploads = watchUploads(a.context);
+  const { a, b, kr, objective } = await setup(stand, '2026-Q2');
+  const uploads = host.watchUploads(a.context);
   const log = await observeApply(a);
-  const online = await setOffline(a);
+  const online = await host.setOffline(a);
   const independentText = 'Сверить отчёт по второй площадке';
   const { plan, write, operation, independent } =
     await test.step('Commit the fact offline and close its card with both local drafts retained', async () => {
       try {
         await input(a).fill(observation);
-        await expect.poll(async () => (await status(form(a), [])).sync).toBe('offline');
+        await expect.poll(async () => (await host.status(host.form(a), [])).sync).toBe('offline');
         const submission = await submitMeasurement(a, log, kr, observation);
-        expect((await status(form(a), [submission.write.key])).sync).toBe('offline');
+        expect((await host.status(host.form(a), [submission.write.key])).sync).toBe('offline');
         await backToList(a);
-        await button(a.frame, otherTitle).click();
+        await host.button(a.frame, otherTitle).click();
         await input(a).fill(independentText);
         await backToList(a);
         const independent = await onlyFactDraft(a, submission.write.key);
         expect(independent.value.fields).toMatchObject({ value: independentText });
-        expect(await load(form(b), submission.write.key)).toBeNull();
+        expect(await host.load(host.form(b), submission.write.key)).toBeNull();
         return { ...submission, independent };
       } finally {
         await online();
       }
     });
 
-  const factStatus = async () => (await status(form(a), [write.key])).keys[write.key];
+  const factStatus = async () => (await host.status(host.form(a), [write.key])).keys[write.key];
   await test.step('Deliver the exact operation and revoke its receipt by importing the same backup', async () => {
-    await sync(form(a));
+    await host.sync(host.form(a));
     await uploads.accepted(operation);
-    await pull(b, write.key, write.value);
+    await host.pull(b, write.key, write.value);
     await expectFacts(b, [write]);
-    await expect.poll(factStatus).toEqual(receipt(write.value));
-    expect(await draft(form(a), write.key)).toBeDefined();
-    const oldId = await deviceId(a.page);
+    await expect.poll(factStatus).toEqual(host.receipt(write.value));
+    expect(await host.draft(host.form(a), write.key)).toBeDefined();
+    const oldId = await host.deviceId(a.page);
     expect(oldId).toBe(operation.clientId);
     await a.page.goto(new URL('/#/config', a.page.url()).href);
     await exportAndImport(a.page);
-    await expect.poll(async () => (await deviceId(a.page)) || oldId).not.toBe(oldId);
-    await reopen(stand, a);
-    await expectBytes(a, [kr, write]);
+    await expect.poll(async () => (await host.deviceId(a.page)) || oldId).not.toBe(oldId);
+    await records.reopen(stand, a);
+    await records.expectBytes(a, [kr, write]);
     expect(await factStatus()).toEqual({ state: 'unknown' });
   });
 
   await handleImportConflict(a);
+  const retryLog = await observeApply(a);
+  await records.expectBytes(a, [objective, kr, write]);
+  expect(records.version(objective).record).toMatchObject({ quarter: '2026-Q2' });
+  await readOnlyJourney(a, async () => {
+    const title = 'Факты КР для закрытия квартала';
+    await host.pressEnter(host.button(a.frame, title));
+    const review = a.frame.getByRole('region', { name: title, exact: true });
+    await expect(review.getByText('II квартал 2026', { exact: true })).toBeVisible();
+    await expect(review.getByRole('listitem')).toHaveCount(1);
+    await expect(review.getByText(observation, { exact: true })).toBeVisible();
+    await expect(review.getByText(/сохранено/iu)).toHaveCount(0);
+    await expect(review.getByText(independentText, { exact: true })).toHaveCount(0);
+    await backToList(a);
+  });
+  expect((await retryLog.jsonValue()).requests).toEqual([]);
   await openClosedKr(a);
   await expectFacts(a, [write]);
   await waitForUnconfirmed(a);
-  const retryLog = await observeApply(a);
   const journal = (profile: StandProfile) =>
     profile.page.evaluate(readFactOperationIds, 'sp-telos:' + KR_VALUE_PREFIX);
   const journals = () => Promise.all([journal(a), journal(b)]);
@@ -371,8 +368,10 @@ test('Keep a visible measurement unconfirmed when its receipt is unavailable', a
   expect(before[1]).toEqual([operation.id]);
 
   await test.step('Retry the same plan, with a real zero-write reply and the draft still present', async () => {
-    await expect.poll(async () => (await draft(form(a), write.key))?.baseVer).toBe(verOf(write));
-    await button(a.frame, 'Повторить').click({ timeout: 10_000 });
+    await expect
+      .poll(async () => (await host.draft(host.form(a), write.key))?.baseVer)
+      .toBe(verOf(write));
+    await host.button(a.frame, 'Повторить').click({ timeout: 10_000 });
     await expect.poll(async () => (await retryLog.jsonValue()).requests.length).toBe(1);
     const { id, command } = (await retryLog.jsonValue()).requests[0]!;
     expect(command).toMatchObject({
@@ -390,15 +389,15 @@ test('Keep a visible measurement unconfirmed when its receipt is unavailable', a
     await waitForUnconfirmed(a);
     expect(await factStatus()).toEqual({ state: 'unknown' });
     await expect(input(a)).toHaveValue(observation);
-    expect(await draft(form(a), write.key)).toBeDefined();
+    expect(await host.draft(host.form(a), write.key)).toBeDefined();
     await expectFacts(a, [write]);
     expect(await journals()).toEqual(before);
   });
 
   await test.step('Explicit removal waits for local deletion and keeps the fact and the other draft', async () => {
-    const deletion = await pauseDraft(form(a), write.key, 'delete');
+    const deletion = await host.pauseDraft(host.form(a), write.key, 'delete');
     try {
-      await button(a.frame, removeInput).click({ timeout: 10_000 });
+      await host.button(a.frame, removeInput).click({ timeout: 10_000 });
       await deletion.entered();
       expect((await deletion.read()).outcome).toBe('');
       await expect(input(a)).toHaveValue(observation);
@@ -406,19 +405,19 @@ test('Keep a visible measurement unconfirmed when its receipt is unavailable', a
       await deletion.release();
     }
     await expect.poll(deletion.read).toMatchObject({ outcome: 'complete', deletes: 1 });
-    await expect.poll(() => draft(form(a), write.key)).toBeUndefined();
+    await expect.poll(() => host.draft(host.form(a), write.key)).toBeUndefined();
     expect((await retryLog.jsonValue()).requests).toHaveLength(1);
     expect(await journals()).toEqual(before);
-    await reopen(stand, a);
+    await records.reopen(stand, a);
     await openClosedKr(a);
     await expect(input(a)).toHaveValue('');
     await expect(a.frame.getByText(unconfirmed, { exact: true })).toHaveCount(0);
     await expectFacts(a, [write]);
     await expectFacts(b, [write]);
-    await expectBytes(a, [kr]);
-    expect(await draft(form(a), independent.key)).toEqual(independent.value);
+    await records.expectBytes(a, [kr]);
+    expect(await host.draft(host.form(a), independent.key)).toEqual(independent.value);
     await backToList(a);
-    await button(a.frame, otherTitle).click();
+    await host.button(a.frame, otherTitle).click();
     await expect(input(a)).toHaveValue(independentText);
   });
 });

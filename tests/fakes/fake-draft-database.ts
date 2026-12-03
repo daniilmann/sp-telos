@@ -21,6 +21,8 @@ function emit(target: EventTarget, type: string, handler: EventListener | null):
   return target.dispatchEvent(new Event(type, { cancelable: type === 'error' }));
 }
 
+type ObserveAbort = (abort: () => void) => void;
+
 interface DatabaseData {
   storeName?: string;
   rows: Map<IDBValidKey, unknown>;
@@ -47,6 +49,7 @@ class FakeTransaction extends EventTarget {
     private readonly data: DatabaseData,
     private readonly mode: IDBTransactionMode,
     private readonly mutations: FakeTransaction[],
+    private readonly abortReadonlyKeys: () => ObserveAbort | undefined,
   ) {
     super();
     if (mode === 'readwrite') data.writers.push(this);
@@ -58,19 +61,31 @@ class FakeTransaction extends EventTarget {
       get: (key: IDBValidKey) => this.#read(() => this.data.rows.get(key)),
       getKey: (key: IDBValidKey) => this.#read(() => (this.data.rows.has(key) ? key : undefined)),
       getAll: () => this.#read(() => [...this.data.rows.values()]),
-      getAllKeys: () => this.#read(() => [...this.data.rows.keys()]),
+      getAllKeys: () =>
+        this.#read(
+          () => [...this.data.rows.keys()],
+          this.mode === 'readonly' ? this.abortReadonlyKeys() : undefined,
+        ),
       put: (value: unknown, key: IDBValidKey) => this.#mutate({ kind: 'put', value, key }),
       add: (value: unknown, key: IDBValidKey) => this.#mutate({ kind: 'add', value, key }),
       delete: (key: IDBValidKey) => this.#mutate({ kind: 'delete', key }),
     };
   }
 
-  #read<T>(read: () => T): FakeRequest<T> {
+  #read<T>(read: () => T, observeAbort?: ObserveAbort): FakeRequest<T> {
     this.#assertActive();
     const request = new FakeRequest<T>();
     this.#reads++;
     this.#run(() => {
       if (this.finished) return;
+      if (observeAbort) {
+        observeAbort(() => {
+          this.#reads--;
+          request.fail(new DOMException('Transaction aborted', 'AbortError'));
+          this.abort();
+        });
+        return;
+      }
       this.#reads--;
       request.succeed(structuredClone(read()));
       this.#completeIfIdle();
@@ -192,6 +207,7 @@ class FakeConnection {
     private readonly data: DatabaseData,
     private readonly mutations: FakeTransaction[],
     private readonly beforeReadwrite: () => void,
+    private readonly abortReadonlyKeys: () => ObserveAbort | undefined,
   ) {}
 
   get objectStoreNames(): string[] & { contains: (name: string) => boolean } {
@@ -211,7 +227,12 @@ class FakeConnection {
       throw new DOMException('Unknown store', 'NotFoundError');
     }
     if (mode === 'readwrite') this.beforeReadwrite();
-    const transaction = new FakeTransaction(this.data, mode, this.mutations);
+    const transaction = new FakeTransaction(
+      this.data,
+      mode,
+      this.mutations,
+      this.abortReadonlyKeys,
+    );
     this.transactions.push(transaction);
     return transaction;
   }
@@ -228,6 +249,13 @@ export function createFakeDraftDatabase() {
   const openNames: string[] = [];
   const openFailures: DOMException[] = [];
   let beforeWrite: (() => void) | undefined;
+  let abortKeys: ObserveAbort | undefined;
+
+  function abortReadonlyKeys(): ObserveAbort | undefined {
+    const abort = abortKeys;
+    abortKeys = undefined;
+    return abort;
+  }
 
   function beforeReadwrite(): void {
     const callback = beforeWrite;
@@ -246,7 +274,7 @@ export function createFakeDraftDatabase() {
       }
       const existing = databases.get(name);
       const data = existing ?? { rows: new Map<IDBValidKey, unknown>(), writers: [] };
-      const connection = new FakeConnection(data, mutations, beforeReadwrite);
+      const connection = new FakeConnection(data, mutations, beforeReadwrite, abortReadonlyKeys);
       connections.push(connection);
       if (!existing) {
         request.result = connection;
@@ -263,6 +291,11 @@ export function createFakeDraftDatabase() {
     factory: { open } as unknown as Pick<IDBFactory, 'open'>,
     beforeNextReadwrite(callback: () => void): void {
       beforeWrite = callback;
+    },
+    abortNextReadonlyGetAllKeys(): Promise<() => void> {
+      return new Promise((requested) => {
+        abortKeys = requested;
+      });
     },
     failNextOpen(): void {
       openFailures.push(new DOMException('Cannot open database', 'UnknownError'));

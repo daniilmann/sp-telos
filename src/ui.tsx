@@ -1,11 +1,9 @@
 // Entry of ui.js (iframe).
-import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
-import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
-import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
+import { createKrValueEditor, type KrValueEditor } from './app/kr-values';
 import { createWeeklyTaskDraft } from './app/weekly-task-draft';
 import {
   createWeeklyTaskOverview,
@@ -13,37 +11,27 @@ import {
   type WeeklyTaskOverviewView,
 } from './app/weekly-task-overview';
 import { bindWeeklyArchiveRestore } from './app/weekly-task-restore';
+import {
+  projectQuarterSnapshot,
+  settleQuarterRoute,
+  type QuarterReadOutcome,
+  type QuarterRoute,
+} from './app/quarter-review';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
 import { createDraftStore } from './platform/draft-store';
-import {
-  enumerationTimeout,
-  newId,
-  now,
-  type EditorFacade,
-  type ReadSnapshot,
-} from './platform/facade';
-import { createIframeFacade, send } from './platform/iframe-messaging';
+import { newId, now } from './platform/facade';
+import { createIframeFacade } from './platform/iframe-messaging';
+import { createViewData, emptyLinks, isRefreshHook, refreshHooks, type ViewData } from './ui-data';
 import { App } from './ui/App';
 import { bindWeeklyCommands, useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
 
-type RefreshHook =
-  | PluginHooks.ANY_TASK_UPDATE
-  | PluginHooks.DATA_CHANGED
-  | PluginHooks.PERSISTED_DATA_CHANGED;
-
-const refreshHooks = [
-  'anyTaskUpdate',
-  'dataChanged',
-  'persistedDataChanged',
-] satisfies `${RefreshHook}`[];
 const boundaryRetryMs = 5_000;
-
-function isRefreshHook(hook: string): hook is RefreshHook {
-  return refreshHooks.some((name) => name === hook);
-}
 
 interface ViewActions {
   readonly load: () => void;
+  readonly openQuarter: () => void;
+  readonly closeQuarter: () => void;
+  readonly clarifyQuarter: (key: string) => void;
   readonly open: (key: string) => void;
   readonly openTask: (taskId: string) => void;
   readonly openSource: (source: string) => void;
@@ -56,27 +44,13 @@ interface ViewActions {
   readonly weeklyCommands?: ReturnType<typeof bindWeeklyCommands>;
 }
 
-const emptyLinks: LinkedReferences = {
-  projects: {},
-  tasks: {},
-  tags: {},
-  krs: {},
-  initiatives: {},
-  initiativeRows: [],
-  taskRows: [],
-  live: new Set(),
-};
-
 function View() {
-  const [data, setData] = useState<{
-    snapshot: ReadSnapshot;
-    draftKeys: readonly string[];
-    measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
-  }>();
+  const [data, setData] = useState<ViewData>();
   const [links, setLinks] = useState(emptyLinks);
   const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
   const { statuses: weeklyStatuses, forms, events: weeklyEvents } = useWeeklyTaskState();
   const [message, setMessage] = useState('Загрузка…');
+  const [hookFailure, setHookFailure] = useState('');
   const [model, setModel] = useState<{
     editor: GoalEditor;
     view: ReturnType<GoalEditor['view']>;
@@ -84,38 +58,30 @@ function View() {
     measurementView: ReturnType<KrValueEditor['view']>;
   }>();
   const [actions, setActions] = useState<ViewActions>();
+  const [quarter, setQuarter] = useState<QuarterRoute>({
+    screen: 'list',
+    selected: null,
+  });
 
   useEffect(() => {
     let active = true;
-    let readNumber = 0;
     let selection = 0;
-    let displayed = 0;
-    let hookFailure = '';
-    const stamps = new WeakMap<ReadSnapshot, number>();
+    let rawCompleted = 0;
+    let seenWipe: string | undefined;
+    let quarterOpen = false;
+    let routeBoundary = 0;
+    let returnToQuarter = false;
     const drafts = createDraftStore();
     const host = createIframeFacade({});
-    const facade: EditorFacade = {
-      ...host,
-      async read(keys?: readonly string[]) {
-        const stamp = ++readNumber;
-        const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
-        const compatibility = send({ cmd: 'compatibility' }).then(
-          (reason) => {
-            if (reason === null) return undefined;
-            return typeof reason === 'string' && reason ? reason : compatibilityFailure;
-          },
-          () => compatibilityFailure,
-        );
-        const [result, reason] = await Promise.all([host.read(keys), compatibility]);
-        const readOnlyReason =
-          [result.readOnlyReason, reason].find((issue) => issue && issue !== enumerationTimeout) ??
-          result.readOnlyReason ??
-          reason;
-        const snapshot = readOnlyReason ? { ...result, readOnlyReason } : result;
-        stamps.set(snapshot, stamp);
-        return snapshot;
-      },
-    };
+    const dataSource = createViewData({
+      host,
+      drafts,
+      active: () => active,
+      setData,
+      setLinks,
+      setMessage,
+    });
+    const { facade, publish } = dataSource;
 
     const editor = createGoalEditor({
       facade,
@@ -188,67 +154,34 @@ function View() {
       setModel({ editor, view, measurements, measurementView: measurements.view() });
     }
 
-    async function publish(snapshot: ReadSnapshot, readReferences = host.readBaseReferences) {
-      const stamp = stamps.get(snapshot) ?? 0;
-      const latest = () => active && stamp >= displayed;
-      const listed = await drafts.list();
-      const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
-      if (!latest()) return;
-      displayed = stamp;
-      setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
-      setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : hookFailure);
-      void publishReferences(snapshot, listed.keys, latest, readReferences);
-      return { keys: listed.keys, measurementDrafts };
+    function observeQuarterRead(outcome: QuarterReadOutcome) {
+      if (!active || outcome.stamp <= routeBoundary || outcome.stamp <= rawCompleted) return;
+      rawCompleted = outcome.stamp;
+      const wipe =
+        outcome.kind === 'received' ? recordAt(outcome.snapshot, WIPE_KEY)?.ver : undefined;
+      const replaced = wipe !== undefined && wipe !== seenWipe;
+      if (wipe !== undefined) seenWipe = wipe;
+      if (!quarterOpen && !replaced) return;
+      setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
     }
 
-    async function publishReferences(
-      snapshot: ReadSnapshot,
-      draftKeys: readonly string[],
-      latest: () => boolean,
-      readReferences: typeof host.readBaseReferences,
-    ) {
-      try {
-        const references = await readReferences();
-        const linked = await resolveLinkedReferences(snapshot, references, draftKeys, (key) =>
-          drafts.read(key),
-        );
-        if (latest()) setLinks(linked);
-      } catch {
-        if (latest()) setMessage('Не удалось прочитать ссылки.');
-      }
-    }
-
-    async function load(initial = false) {
-      const requested = selection;
-      try {
-        const key = editor.view().key;
-        const updateOpen = editor.beginRefresh();
-        const updateMeasurements = measurements.beginRefresh();
-        const draftKey = measurements.view().draftKey;
-        const pending = facade.read([...(key ? [key] : []), ...(draftKey ? [draftKey] : [])]);
-        let references: ReturnType<typeof host.readBaseReferences> | undefined;
-        const readReferences = () => (references ??= host.readBaseReferences());
-        readListLinks = async () => ({ state: await pending, references: await readReferences() });
-        void overview.refresh();
-        const result = await pending;
-        const [listed] = await Promise.all([
-          publish(result, readReferences),
-          updateOpen(result),
-          updateMeasurements(result),
-        ]);
-        if (initial && listed && result.readOnlyReason === enumerationTimeout) void load();
-        const wipe = recordAt(result, WIPE_KEY)?.ver;
-        const first = listed?.keys.find((key) => !key.startsWith('weekly:'));
-        if (initial && listed && first && wipe) {
-          const handled = await drafts.readWipeVersion().catch(() => undefined);
-          if (active && selection === requested && !editor.view().key && wipe !== handled) {
-            const measurement = listed.measurementDrafts.find(({ key }) => key === first);
-            await openCard(measurement?.krKey ?? first, measurement?.key);
-          }
-        }
-      } catch {
-        if (active) setMessage('Не удалось прочитать данные.');
-      }
+    function load(initial = false) {
+      return dataSource.load(
+        {
+          editor,
+          measurements,
+          observeQuarterRead,
+          quarterOpen: () => quarterOpen,
+          routeBoundary: () => routeBoundary,
+          selection: () => selection,
+          setReadListLinks: (read) => {
+            readListLinks = read;
+          },
+          overview,
+          openCard,
+        },
+        initial,
+      );
     }
 
     function refresh() {
@@ -261,7 +194,39 @@ function View() {
       boundaryTimer = undefined;
       refreshVisible();
     }
-    async function openCard(key: string, draftKey?: string) {
+
+    function openQuarter() {
+      if (editor.view().key || quarterOpen) return;
+      quarterOpen = true;
+      const stamp = (routeBoundary = dataSource.readNumber);
+      setQuarter((route) => {
+        const key = route.screen === 'list' ? route.selected : null;
+        return {
+          screen: 'quarter',
+          selection: key === null ? { kind: 'pending', key } : { kind: 'explicit', key },
+          read: { kind: 'loading', stamp },
+        };
+      });
+      refresh();
+    }
+
+    function closeQuarter() {
+      if (!quarterOpen) return;
+      quarterOpen = false;
+      routeBoundary = dataSource.readNumber;
+      setQuarter((route) =>
+        route.screen === 'quarter'
+          ? {
+              screen: 'list',
+              selected: route.selection.kind === 'explicit' ? route.selection.key : null,
+            }
+          : route,
+      );
+    }
+
+    async function openCard(key: string, draftKey?: string, clarify = false) {
+      returnToQuarter = clarify && quarterOpen;
+      closeQuarter();
       const requested = ++selection;
       await editor.open(key);
       if (!active || requested !== selection || editor.view().key !== key) return;
@@ -272,8 +237,8 @@ function View() {
       void Promise.resolve()
         .then(PluginAPI.registerHook.bind(PluginAPI, hook, refresh))
         .catch(() => {
-          hookFailure = 'Не удалось подписаться на обновления. Доступно ручное обновление.';
-          if (active) setMessage(hookFailure);
+          if (active)
+            setHookFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
         });
     }
     setActions({
@@ -302,6 +267,11 @@ function View() {
           ),
         ),
       }),
+      openQuarter,
+      closeQuarter,
+      clarifyQuarter(key) {
+        void openCard(key, undefined, true);
+      },
       open(key) {
         void openCard(key);
       },
@@ -338,8 +308,14 @@ function View() {
         const requested = ++selection;
         void editor.leave(choice, measurements.view().draftKey).then((left) => {
           if (!active || selection !== requested) return;
-          if (left) measurements.close();
-          else if (choice === 'stay') measurements.pause(false);
+          if (left) {
+            measurements.close();
+            if (returnToQuarter) {
+              returnToQuarter = false;
+              openQuarter();
+              return;
+            }
+          } else if (choice === 'stay') measurements.pause(false);
           if (left || choice === 'stay') refresh();
         });
       },
@@ -379,6 +355,22 @@ function View() {
   if (!model || !actions) return <p role="status">{message}</p>;
   const { editor, view, measurements, measurementView } = model;
   const open = actions.open;
+  const quarterView =
+    quarter.screen === 'quarter' && !view.key
+      ? {
+          model: projectQuarterSnapshot(quarter.read, quarter.selection.key),
+          hookFailure,
+          onSelect: (key: string | null) => {
+            setQuarter((route) =>
+              route.screen === 'quarter'
+                ? { ...route, selection: { kind: 'explicit', key } }
+                : route,
+            );
+          },
+          onBack: actions.closeQuarter,
+          onClarify: actions.clarifyQuarter,
+        }
+      : undefined;
   return (
     <App
       editor={editor}
@@ -397,10 +389,12 @@ function View() {
       draftKeys={data?.draftKeys ?? []}
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}
-      message={message}
+      message={message || hookFailure}
       open={open}
       refresh={actions.load}
       openTask={actions.openTask}
+      quarter={quarterView}
+      openQuarter={actions.openQuarter}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
       resolveWipe={actions.resolveWipe}

@@ -13,6 +13,7 @@ import {
 async function beginReplacementAfterFailedRemoval() {
   const f = openOverview();
   f.readSaveState.mockResolvedValueOnce(candidate);
+  f.readSaveState.mockResolvedValueOnce({ state: 'failed', sync: 'ok' });
   await f.publish();
   const original = f.press(f.button(planLabel)!);
   await f.commit(0);

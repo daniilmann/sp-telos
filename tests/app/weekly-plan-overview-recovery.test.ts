@@ -194,6 +194,7 @@ it('offers a new plan from the open Backlog after saved and superseded outcomes'
       ref: { opId: 'next-op', resultId: 'next-result' },
     } as const;
     f.sendIntent.mockResolvedValueOnce(nextAccepted);
+    f.readSaveState.mockResolvedValueOnce({ state: 'failed', sync: 'ok' });
     const next = f.press(freshPlan);
     await f.commit(outcome.state === 'saved' ? 2 : 1);
     await next;
