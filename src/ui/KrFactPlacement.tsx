@@ -10,7 +10,7 @@ import type { KrFact } from '../core/kr-measurements';
 type ManualFact = Pick<KrFact, 'key' | 'at' | 'value'>;
 type FactList = Omit<KrBlockList, 'manual'> & {
   readonly facts: readonly ManualFact[];
-  readonly emptyMessage?: string | undefined;
+  readonly emptyReason?: 'partial' | 'absent' | undefined;
 };
 
 type Placement = FactList & {
@@ -22,6 +22,9 @@ interface Subscription {
   manualCount: number;
   handle?: ReturnType<WatchKrBlocks>;
 }
+
+const checkingLayout: KrBlockLayout = { state: 'checking', rows: [] };
+const incompleteLayout: KrBlockLayout = { state: 'incomplete', rows: [] };
 
 function closeSubscription(current: Subscription | undefined) {
   try {
@@ -75,11 +78,11 @@ function useKrBlockLayout({
     } catch {
       subscriptionRef.current = { snapshot, manualCount: manual.length };
       closeSubscription(current);
-      setReceived(undefined);
+      setReceived({ snapshot, layout: incompleteLayout });
     }
   }, [watch, snapshot, facts, krKey, kind]);
 
-  return received && received.snapshot === snapshot ? received.layout : undefined;
+  return received && received.snapshot === snapshot ? received.layout : checkingLayout;
 }
 
 const enteredAt = new Intl.DateTimeFormat('ru-RU', {
@@ -131,7 +134,7 @@ function factRows(
 function FactRows({
   facts,
   kind,
-  emptyMessage,
+  emptyReason,
   layout,
 }: FactList & { readonly layout?: KrBlockLayout | undefined }) {
   const rows = factRows(facts, kind, layout?.rows ?? []);
@@ -147,9 +150,10 @@ function FactRows({
         />
       )}
       {state === 'incomplete' && <p role="status">Защищённые измерения прочитаны не полностью.</p>}
-      {rows.length === 0 && state !== 'checking' && state !== 'incomplete' && emptyMessage && (
-        <p>{emptyMessage}</p>
-      )}
+      {rows.length === 0 && emptyReason === 'partial' && <p>Данных о фактах недостаточно.</p>}
+      {rows.length === 0 &&
+        emptyReason === 'absent' &&
+        (state === undefined || state === 'ready') && <p>В текущих данных нет внесённых фактов.</p>}
     </>
   );
 }

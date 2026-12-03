@@ -96,18 +96,12 @@ function ObjectiveFacts({
             facts={facts}
             snapshot={snapshot}
             watch={watchKrBlocks}
-            emptyMessage={emptyFactMessage(emptyReason, stale)}
+            emptyReason={stale && emptyReason === 'absent' ? undefined : emptyReason}
           />
         </div>
       ))}
     </section>
   );
-}
-
-function emptyFactMessage(reason: 'partial' | 'absent' | undefined, stale: boolean) {
-  if (reason === 'partial') return 'Данных о фактах недостаточно.';
-  if (reason === 'absent' && !stale) return 'В текущих данных нет внесённых фактов.';
-  return undefined;
 }
 
 function ReviewStatus({ model, hookFailure }: Pick<QuarterReviewProps, 'model' | 'hookFailure'>) {
