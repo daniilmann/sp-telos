@@ -132,6 +132,10 @@ export function createWeeklyTaskSave({
         ? await attempt.readPriorityToken().catch(() => undefined)
         : undefined;
       if (!isCurrent()) return;
+      if (attempt.readPriorityToken && !priorityToken) {
+        status(retryOnly);
+        return;
+      }
       const result = await applyWeeklyTaskSave(candidate, {
         signal,
         isCurrent: () => isCurrent() && !application.applied,
@@ -149,10 +153,7 @@ export function createWeeklyTaskSave({
             application.applied = true;
             settled();
             status(
-              draft.fields.input !== undefined ||
-                application.retention?.keepsInput ||
-                !ownsInput() ||
-                (attempt.readPriorityToken && !priorityToken)
+              draft.fields.input !== undefined || application.retention?.keepsInput || !ownsInput()
                 ? { state: 'settled' }
                 : {
                     state: 'saved',

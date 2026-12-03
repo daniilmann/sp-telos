@@ -21,7 +21,7 @@ test.beforeAll(buildOverview);
 const lifecycle = 'active-lifecycle';
 const nextLifecycle = 'reloaded-lifecycle';
 const nextPriorityToken = 'external-priority';
-const unknown = 'Состояние неизвестно';
+const unknown = 'Подтверждение недоступно';
 const intentOf = (page: Page) =>
   page.evaluate(() => window.weeklyActionHost.sent.map(({ request }) => request));
 const choiceOf = (row: Locator) => row.getByRole('combobox', { name: 'Приоритет', exact: true });

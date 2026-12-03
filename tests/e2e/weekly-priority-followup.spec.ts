@@ -266,8 +266,11 @@ test('cold accepted then unknown still retries the same accepted operation', asy
   await expect
     .poll(() => observedSaves(page))
     .toEqual([{ ref: firstRef, state: { state: 'unknown', sync: 'ok' } }]);
-  await expect(row.getByRole('status').filter({ hasText: 'Состояние неизвестно' })).toBeVisible();
-  await expect(applyCurrent(row)).toHaveCount(0);
+  await expect(
+    row.getByRole('status').filter({ hasText: 'Подтверждение недоступно' }),
+  ).toBeVisible();
+  await expect(applyCurrent(row)).toHaveCount(1);
+  expect(await sent(page)).toEqual([{ mode: 'reconcile', intent: original.intent }]);
   await retry(row).click();
   await expectPending(page, row);
   await page.evaluate(
