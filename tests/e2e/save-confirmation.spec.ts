@@ -126,8 +126,40 @@ test('offline input survives closing the form and retry obtains a new acknowledg
   await expect(button(reopened.frame, 'Повторить')).toBeVisible();
   await expectSyncHealthy();
   expect(uploads.count(), 'Browser uploads while offline').toBe(0);
-  await reconnect(page);
-  await expectSyncReady(page);
+  const poll = await form(reopened).evaluateHandle((_body, key) => {
+    const read = PluginAPI.getSyncedDataSaveState;
+    const state = { online: false, completed: false };
+    PluginAPI.getSyncedDataSaveState = async (...args) => {
+      // The form schedules its next poll only after publishing the previous result.
+      const target = args[0].includes(key);
+      if (target && state.online) state.completed = true;
+      const result = await read.apply(PluginAPI, args);
+      if (target && result.sync === 'ok') state.online = true;
+      return result;
+    };
+    return {
+      state,
+      restore: () => {
+        PluginAPI.getSyncedDataSaveState = read;
+      },
+    };
+  }, offline.key);
+  try {
+    await reconnect(page);
+    await expectSyncReady(page);
+    await expect
+      .poll(() => poll.evaluate(({ state }) => state.completed), {
+        message: 'Form completed its first online save-state poll',
+        timeout: 25_000,
+      })
+      .toBe(true);
+    await expect(button(reopened.frame, 'Повторить')).toBeEnabled({ timeout: 25_000 });
+  } finally {
+    await poll.evaluate(({ restore }) => {
+      restore();
+    });
+    await poll.dispose();
+  }
   expect(uploads.count(), 'Browser uploads before Retry').toBe(0);
   // The second profile sees the persisted encrypted operation before host decryption.
   const downloaded = watchDownloads(b.page);
