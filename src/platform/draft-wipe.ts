@@ -158,12 +158,7 @@ export function draftWipeFor(drafts: DraftStore, options: Options = {}): DraftWi
 
 export async function pendingDraftWipe(drafts: DraftStore, ver: string) {
   const controller = draftWipeFor(drafts);
-  if (!controllers.get(drafts)?.observedByView) {
-    // A previous empty snapshot can become stale when the marker write failed
-    // and a draft was subsequently created under the same wipe version.
-    await controller.observe('');
-    await controller.observe(ver);
-  }
+  if (!controllers.get(drafts)?.observedByView) await controller.observe(ver);
   const wipe = controller.view();
   if (wipe.phase === 'idle') return undefined;
   return wipe.phase === 'question' ? { ver: wipe.ver, count: wipe.count } : { ver, count: 0 };
