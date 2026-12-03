@@ -266,6 +266,59 @@ test('Keep a journal reference through archive and backup import', async ({ stan
   await open(author);
   await expect(author.frame.getByText(renamed).first()).toBeVisible();
   expect(await load(form(author), dangling.key)).toBe(dangling.value);
+
+  await test.step('Keep the text and the previous reference when a replacement disappears', async () => {
+    const candidate = 'Temporary journal reference';
+    const replacementId = await native.task(reader, candidate);
+    const replacement = native.taskKey(replacementId);
+    expect(replacement).not.toBe(link);
+    await host.sync(form(reader));
+    await pressEnter(row(author, changed));
+    await expect(picker(author)).toHaveValue(link);
+    // Keep autosave idle while the selected task is still live.
+    await input(author).fill('');
+    await expect(async () => {
+      await host.sync(form(author));
+      await press(author, 'Обновить');
+      await native.choose(picker(author), candidate);
+    }).toPass({ timeout: 30_000 });
+    await native.expectChoice(picker(author), candidate);
+    await expect(picker(author)).toHaveValue(replacement);
+
+    await native.deleteTask(reader, replacementId);
+    await host.sync(form(reader));
+    await expect(async () => {
+      await host.sync(form(author));
+      expect(await native.findTask(author, replacementId)).toBeUndefined();
+      await press(author, 'Обновить');
+      await expect(picker(author).locator('option:checked')).toHaveText('Недоступно', {
+        timeout: 3_000,
+      });
+    }).toPass({ timeout: 30_000 });
+
+    const text = 'Keep the journal text after a rejected replacement';
+    await input(author).fill(text);
+    await expect(author.frame.getByRole('status')).toContainText('Новая связь недоступна.');
+    await expect(button(author, 'Повторить')).toBeVisible();
+    await expect(input(author)).toHaveValue(text);
+    await expect(picker(author)).toHaveValue(replacement);
+    await expectValue(author, dangling);
+
+    const previous = version(dangling);
+    const recovered = await writeFrom(
+      author,
+      () => press(author, 'Сохранить текст без новой связи'),
+      previous.ver,
+    );
+    expect(recovered.key).toBe(dangling.key);
+    expect(exactEntry(recovered, text, link, previous.createdAt).ver).not.toBe(previous.ver);
+    await confirmJournal(author, recovered);
+    await expect(input(author)).toHaveValue(text);
+    await expect(picker(author)).toHaveValue(link);
+    await native.expectChoice(picker(author), renamed);
+
+    await receive(reader, recovered, text);
+  });
 });
 
 async function wipe(author: StandProfile, reader: StandProfile) {
