@@ -1,16 +1,16 @@
-import type { AssistantKrDisplay } from '../../core/assistant-kr-display';
-import { KrHistory, krHistoryStatus } from './KrHistory';
+import type { WatchKrBlocks } from '../../app/kr-blocks';
 import { unconfirmed, unconfirmedMessage, type KrValueEditor } from '../../app/kr-values';
+import { KrFactPlacement } from '../../ui/KrFactPlacement';
 
 export function KrValues({
   editor,
   view,
   openAssistant,
-  protection,
+  watchKrBlocks,
 }: {
   readonly editor: KrValueEditor;
   readonly view: ReturnType<KrValueEditor['view']>;
-  readonly protection: AssistantKrDisplay | undefined;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
   readonly openAssistant: ((krRef: string) => void) | undefined;
 }) {
   const blocked = Boolean(view.readOnlyReason || view.wipe || view.conflict);
@@ -31,8 +31,14 @@ export function KrValues({
           </button>
         )}
       </header>
-      <MeasurementList facts={view.measurements} />
-      <KrHistory krKey={view.key} projection={protection} live={view.live} />
+      <KrFactPlacement
+        key={view.key}
+        krKey={view.key}
+        kind="card"
+        facts={view.measurements}
+        snapshot={view.live ? view.measurementSnapshot : undefined}
+        watch={watchKrBlocks}
+      />
       {view.readOnlyReason && <p class="callout callout--warning">{view.readOnlyReason}</p>}
       {view.conflict && !view.wipe && (
         <p class="callout callout--warning">
@@ -122,25 +128,5 @@ export function KrValues({
         </form>
       )}
     </section>
-  );
-}
-
-function MeasurementList({
-  facts,
-}: {
-  readonly facts: ReturnType<KrValueEditor['view']>['measurements'];
-}) {
-  if (facts.length === 0) return null;
-  return (
-    <ul class="list">
-      {facts.map((fact) => (
-        <li class="list-item" key={fact.key}>
-          {fact.value}
-          {'confirmation' in fact && (
-            <span class="text-muted"> · {krHistoryStatus[fact.confirmation]}</span>
-          )}
-        </li>
-      ))}
-    </ul>
   );
 }

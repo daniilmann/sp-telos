@@ -1,7 +1,7 @@
 import type { KrHistoryRow, KrProjection, ProtectedMeasurement } from './assistant-kr-projection';
 import type { AssistantDecision, AssistantOfferedRecord } from './assistant-kr-records';
 
-// Structural subset of the protected records, matching the optional host API.
+// Structural subset of the protected records for the verified reader document.
 export interface AssistantKrDisplayRow extends Pick<KrHistoryRow, 'proposalId' | 'status'> {
   readonly offered: Pick<AssistantOfferedRecord, 'krRef' | 'value' | 'at' | 'quoteRef' | 'agent'>;
   readonly decision?: AssistantDecision;
@@ -17,17 +17,6 @@ export interface AssistantKrDisplayProjection {
   readonly history: readonly AssistantKrDisplayRow[];
   readonly measurements: readonly AssistantKrDisplayMeasurement[];
 }
-
-export interface AssistantKrDisplay extends AssistantKrDisplayProjection {
-  readonly revision: string | null;
-}
-
-export const incompleteAssistantKrDisplay: AssistantKrDisplay = {
-  revision: null,
-  incomplete: true,
-  history: [],
-  measurements: [],
-};
 
 export function toAssistantKrDisplayProjection({
   history,

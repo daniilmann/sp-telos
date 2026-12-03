@@ -1,4 +1,3 @@
-import type { AssistantKrDisplayProjection } from '../core/assistant-kr-display';
 import { buildPlan, EMPTY_STATE, type Plan } from '../core/plan';
 import * as records from '../core/records';
 import { sameDraft, type Draft, type DraftStore } from '../platform/draft-store';
@@ -397,14 +396,15 @@ export function createKrValueEditor({ facade, drafts, now, newId, onChange }: De
       input(source.value);
       return submit(false, source);
     },
-    view(protection?: AssistantKrDisplayProjection) {
+    view() {
       const reason = readOnly(card);
       const alive = live(card);
       return {
         key: card.key,
         ready: card.snapshot !== undefined,
         live: alive,
-        measurements: alive ? readMeasurements(card.key, card.snapshot?.entries, protection) : [],
+        measurements: alive ? readMeasurements(card.key, card.snapshot?.entries) : [],
+        measurementSnapshot: card.snapshot,
         ...(card.input && { draftKey: card.input.key }),
         value: card.input?.value ?? '',
         busy: !idle(card),

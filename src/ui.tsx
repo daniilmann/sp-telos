@@ -1,18 +1,13 @@
 // Entry of ui.js (iframe).
 import { createQuarterView } from './ui/reviews/QuarterReview';
-import type { AssistantKrDisplay } from './core/assistant-kr-display';
-import {
-  watchAssistantKrDisplay,
-  type AssistantKrDisplayHost,
-} from './platform/assistant-kr-display';
 import type { PluginHooks } from '@super-productivity/plugin-api';
 import { render } from 'preact';
-import { flushSync } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
-import { requestAssistant } from './app/assistant-entry';
+import { requestAssistant, type AssistantHost } from './app/assistant-entry';
 import { goalRecords, recordAt } from './app/commands';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
+import type { WatchKrBlocks } from './app/kr-blocks';
 import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
 import {
   settleQuarterRoute,
@@ -51,6 +46,7 @@ interface ViewActions {
   readonly discard: (key: string) => void;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly openAssistant: ((krRef?: string) => void) | undefined;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
   readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
 }
@@ -72,7 +68,6 @@ function View() {
     draftKeys: readonly string[];
     measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   }>();
-  const [protection, setProtection] = useState<AssistantKrDisplay>();
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
@@ -103,8 +98,8 @@ function View() {
     const stamps = new WeakMap<ReadSnapshot, number>();
     const drafts = createDraftStore();
     const host = createHostFacade();
-    const assistantHost: typeof PluginAPI & AssistantKrDisplayHost = PluginAPI;
-    const closeProtection = watchAssistantKrDisplay(assistantHost, setProtection, flushSync);
+    const assistantHost: typeof PluginAPI &
+      AssistantHost & { watchAssistantKrBlocks?: WatchKrBlocks } = PluginAPI;
     const facade: EditorFacade = {
       ...host,
       apply: (plan, onIncomplete) =>
@@ -297,6 +292,11 @@ function View() {
     setActions({
       load: refresh,
       openAssistant: typeof assistantHost.openAssistant === 'function' ? openAssistant : undefined,
+      watchKrBlocks:
+        'watchAssistantKrBlocks' in assistantHost &&
+        typeof assistantHost.watchAssistantKrBlocks === 'function'
+          ? assistantHost.watchAssistantKrBlocks.bind(assistantHost)
+          : undefined,
       openQuarter,
       closeQuarter,
       clarifyQuarter(key) {
@@ -365,7 +365,6 @@ function View() {
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
-      closeProtection();
     };
   }, []);
 
@@ -373,14 +372,14 @@ function View() {
   const { editor, view, measurements } = model;
   const quarterView = view.key
     ? undefined
-    : createQuarterView(quarter, protection, hookFailure, setQuarter, actions);
+    : createQuarterView(quarter, hookFailure, setQuarter, actions);
   return (
     <App
       editor={editor}
       view={view}
       measurements={measurements}
-      measurementView={measurements.view(protection)}
-      protection={protection}
+      measurementView={measurements.view()}
+      watchKrBlocks={actions.watchKrBlocks}
       records={data ? goalRecords(data.snapshot) : {}}
       links={links}
       draftKeys={data?.draftKeys ?? []}

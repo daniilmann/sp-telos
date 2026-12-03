@@ -1,6 +1,6 @@
-import type { AssistantKrDisplay } from '../core/assistant-kr-display';
 import { linkedKind } from '../app/linked-editor-intent';
 import type { GoalEditor } from '../app/goal-editor';
+import type { WatchKrBlocks } from '../app/kr-blocks';
 import type { KrValueEditor, listKrValueDrafts } from '../app/kr-values';
 import type { GoalRecord } from '../core/goals';
 import type { LinkedReferences } from '../app/initiative-task-links';
@@ -19,7 +19,7 @@ interface AppProps {
   readonly view: ReturnType<GoalEditor['view']>;
   readonly measurements: KrValueEditor;
   readonly measurementView: ReturnType<KrValueEditor['view']>;
-  readonly protection: AssistantKrDisplay | undefined;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly openAssistant: ((krRef?: string) => void) | undefined;
@@ -28,7 +28,7 @@ interface AppProps {
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly refresh: () => void;
-  readonly quarter: QuarterReviewProps | undefined;
+  readonly quarter: Omit<QuarterReviewProps, 'watchKrBlocks'> | undefined;
   readonly openQuarter: () => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
@@ -45,7 +45,7 @@ export function App({
   view,
   measurements,
   measurementView,
-  protection,
+  watchKrBlocks,
   measurementDrafts,
   openMeasurement,
   openAssistant,
@@ -81,7 +81,7 @@ export function App({
         editor={measurements}
         view={measurementView}
         openAssistant={openAssistant}
-        protection={protection}
+        watchKrBlocks={watchKrBlocks}
       />
     ) : undefined;
   const form = {
@@ -118,7 +118,11 @@ export function App({
   );
   const selectedForm = kind ? <LinkForm {...form} links={links} /> : goalForm;
   const review = view.key ? undefined : quarter;
-  const detail = review ? <QuarterReview {...review} /> : selectedForm;
+  const detail = review ? (
+    <QuarterReview {...review} watchKrBlocks={watchKrBlocks} />
+  ) : (
+    selectedForm
+  );
   return (
     <main class="page stack" lang="ru">
       <header class="page-header">
