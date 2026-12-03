@@ -11,6 +11,11 @@ import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
 import { goalWrite } from '../fakes/fake-facade';
 import { createJournalHost, journalWriteRecord } from '../fakes/journal-editor-facade';
 import {
+  fixture as editorFixture,
+  text,
+  tick as editorTick,
+} from '../fakes/journal-editor-fixture';
+import {
   closed as krRecord,
   fixture as measurementFixture,
   krKey,
@@ -226,3 +231,85 @@ it('preserves the KR intent through plan preparation, base confirmation and retr
     vi.unstubAllGlobals();
   }
 });
+
+it('opens one wipe question at exactly one MiB of legacy drafts and reuses the space', async () => {
+  const { store, disk, commit } = fixture();
+  const writer = store();
+  const observer = store();
+  const measurementKey = 'kr:10000000-0000-4000-8000-000000000008';
+  const emptyJournal = { fields: { text: '' }, baseVer: 'absent', at };
+  const measure = (value: Draft) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  const full = 1_048_576;
+  const filled = {
+    ...emptyJournal,
+    fields: { text: 'a'.repeat(full - measure(legacy) * 2 - measure(emptyJournal)) },
+  };
+  const flush = vi.spyOn(observer, 'flush');
+  writer.write(goalKey, legacy);
+  writer.write(measurementKey, legacy);
+  writer.write(journalKey, filled);
+  expect(await commit(writer.flush())).toEqual({ ok: true });
+  const seed = disk();
+  expect([...seed.values()].reduce<number>((sum, row) => sum + measure(row as Draft), 0)).toBe(
+    full,
+  );
+
+  const controller = draftWipeFor(observer);
+  await controller.observe(wipe);
+  expect(controller.view()).toEqual({ phase: 'question', ver: wipe, count: 3 });
+  expect(disk()).toEqual(seed);
+  expect(flush).not.toHaveBeenCalled();
+  await commit(controller.answer('delete'));
+  expect(disk()).toEqual(new Map([['meta:last-handled-wipe', wipe]]));
+
+  writer.write(journalKey, { ...filled, intentId: uuid(7) });
+  expect(await commit(writer.flush())).toEqual({ ok: true });
+  expect(disk().get(journalKey)).toEqual({ ...filled, intentId: uuid(7) });
+});
+
+it.each(['complete', 'abort', 'timeout', 'peer edit'] as const)(
+  'settles a recovery claim at its transaction boundary: %s',
+  async (outcome) => {
+    const f = editorFixture(EMPTY_STATE);
+    const key = journalKey;
+    const draft = { fields: { text }, baseVer: uuid(4), at, intentId: uuid(5) };
+    const peer = f.store();
+    peer.write(key, draft);
+    await f.drain();
+    const form = await f.open(key);
+    expect(form.view().conflict).toBe('missing');
+
+    const recovering = form.resolveConflict('restore');
+    const claim = await f.mutation();
+    const [recoveredKey] = claim.pendingKeys;
+    if (typeof recoveredKey !== 'string') throw new Error('Expected the recovery key');
+    expect(recoveredKey).not.toBe(key);
+    claim.succeedRequest();
+    await editorTick();
+    expect(f.disk(key)).toEqual(draft);
+    expect(f.disk(recoveredKey)).toBeUndefined();
+
+    if (outcome === 'abort') claim.abort();
+    else if (outcome === 'timeout') await editorTick(5000);
+    else {
+      if (outcome === 'peer edit') peer.write(key, { ...draft, intentId: uuid(6) });
+      claim.complete();
+      await f.drain();
+    }
+    await recovering;
+    if (outcome === 'complete' || outcome === 'peer edit') {
+      expect(form.view().entry).toMatchObject({ key: recoveredKey, text });
+      expect(f.disk(recoveredKey)).toMatchObject({ fields: { text }, baseVer: 'absent' });
+      expect(f.disk(recoveredKey)!.intentId).not.toBe(draft.intentId);
+      expect(f.disk(key)).toEqual(
+        outcome === 'complete' ? undefined : { ...draft, intentId: uuid(6) },
+      );
+    } else {
+      expect(form.view().entry).toMatchObject({ key, text });
+      expect(f.disk(key)).toEqual(draft);
+      expect(f.disk(recoveredKey)).toBeUndefined();
+    }
+    expect(f.facade.submit).not.toHaveBeenCalled();
+    form.close();
+  },
+);

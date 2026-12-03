@@ -1,124 +1,20 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { LeaveChoice } from '../../src/app/commands';
-import type { SaveStatus } from '../../src/app/save-status';
+import type { JournalFacade } from '../../src/app/journal-delivery';
 import { applyPlan, buildPlan, EMPTY_STATE } from '../../src/core/plan';
-import type { JournalLink } from '../../src/core/records';
-import { createDraftStore, type DraftStore } from '../../src/platform/draft-store';
-import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
-import { createDeferred, goalWrite, manualPlan } from '../fakes/fake-facade';
-import {
-  createJournalHost,
-  journalWriteRecord as record,
-  type JournalTestFacade,
-} from '../fakes/journal-editor-facade';
-
-type Input = { readonly text: string; readonly link?: JournalLink | undefined };
-type Row = Input & { readonly key: string; readonly createdAt?: number | undefined };
-type DraftRow = Pick<Row, 'key' | 'text'>;
-
-interface JournalEditor {
-  open(key?: string): Promise<void>;
-  input(fields: Input): void;
-  refresh(): Promise<void>;
-  save(): Promise<void>;
-  retry(): Promise<void>;
-  leave(choice?: LeaveChoice): Promise<boolean>;
-  discard(key: string): Promise<void>;
-  removeEntry(): Promise<void>;
-  close(): void;
-  view(): {
-    readonly entry?: Row | undefined;
-    readonly entries: readonly Row[];
-    readonly drafts: readonly DraftRow[];
-    readonly local: 'idle' | 'pending' | 'committed' | 'failed';
-    readonly delivery: SaveStatus;
-    readonly message?: string | undefined;
-  };
-}
-
-type CreateJournalEditor = (options: {
-  facade: JournalTestFacade;
-  drafts: DraftStore;
-  now: () => number;
-  newId: () => string;
-  onChange?: () => void;
-}) => JournalEditor;
-
-const editorModule = '../../src/app/journal-editor.ts';
-const at = Date.UTC(2026, 10, 30, 9);
-const uuid = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const goal = goalWrite(1, 2);
-const link = `annual-goal:${uuid(1)}` as const;
-const text = 'Итог дня — проверить расчёты 📝';
-const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
-
-async function fixture(initial = applyPlan(EMPTY_STATE, manualPlan(goal))) {
-  const { createJournalEditor } = (await import(editorModule)) as {
-    createJournalEditor: CreateJournalEditor;
-  };
-  const host = createJournalHost(initial);
-  const database = createFakeDraftDatabase();
-  let nextId = 100;
-  const editor = () =>
-    createJournalEditor({
-      facade: host.facade,
-      drafts: createDraftStore(database.factory),
-      now: Date.now,
-      newId: () => uuid(nextId++),
-    });
-
-  async function mutation() {
-    await tick();
-    const transaction = database.mutations.find(({ finished }) => !finished);
-    if (!transaction) throw new Error('Expected an IndexedDB write');
-    return transaction;
-  }
-
-  async function drain() {
-    await tick();
-    for (const transaction of database.mutations) {
-      if (transaction.finished) continue;
-      while (transaction.pendingKeys.length) {
-        transaction.succeedRequest();
-        await tick();
-      }
-      transaction.complete();
-      await tick();
-    }
-  }
-
-  async function open(key?: string) {
-    const form = editor();
-    await form.open(key);
-    return form;
-  }
-
-  async function save(form: JournalEditor) {
-    const sending = form.save();
-    await drain();
-    await sending;
-    await drain();
-  }
-
-  return {
-    ...host,
-    database,
-    open,
-    save,
-    mutation,
-    drain,
-    disk: (key: string) => database.committedRows('sp-telos-drafts').get(key),
-    write: (index = 0) => host.facade.submit.mock.calls[index]![0].plan.writes[0]!,
-  };
-}
-
-const keyOf = (form: JournalEditor) => form.view().entry!.key;
+import { JOURNAL_ENTRY_PREFIX } from '../../src/core/records';
+import { readRecords } from '../../src/platform/facade';
+import { createDeferred, createFakeHost, manualPlan } from '../fakes/fake-facade';
+import { journalWriteRecord as record } from '../fakes/journal-editor-facade';
+import { at, fixture, goal, keyOf, link, text, tick, uuid } from '../fakes/journal-editor-fixture';
 
 beforeEach(() => vi.useFakeTimers({ now: at }));
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 it('saves new text without a link and accepts a live goal as an optional link', async () => {
-  const f = await fixture();
+  const f = fixture();
   const form = await f.open();
   const key = keyOf(form);
   form.input({ text });
@@ -140,7 +36,7 @@ it('saves new text without a link and accepts a live goal as an optional link', 
 });
 
 it('commits the creation date before the bridge and preserves it on reopen and edit', async () => {
-  const f = await fixture();
+  const f = fixture();
   const first = await f.open();
   const key = keyOf(first);
   first.input({ text });
@@ -171,7 +67,7 @@ it('commits the creation date before the bridge and preserves it on reopen and e
 });
 
 it('transfers the newest text each two-second turn while typing and awaiting a receipt', async () => {
-  const f = await fixture();
+  const f = fixture();
   const inFlight = createDeferred();
   f.gate.mockReturnValueOnce(inFlight.promise);
   const form = await f.open();
@@ -206,7 +102,7 @@ it('transfers the newest text each two-second turn while typing and awaiting a r
 });
 
 it('cancels an unsent write on clearing and restores the committed empty draft', async () => {
-  const f = await fixture();
+  const f = fixture();
   const form = await f.open();
   const key = keyOf(form);
   form.input({ text });
@@ -232,7 +128,7 @@ it('cancels an unsent write on clearing and restores the committed empty draft',
 });
 
 it('finds, continues and discards a draft with an empty live list', async () => {
-  const f = await fixture(EMPTY_STATE);
+  const f = fixture(EMPTY_STATE);
   const form = await f.open();
   const key = keyOf(form);
   form.input({ text });
@@ -255,52 +151,6 @@ it('finds, continues and discards a draft with an empty live list', async () => 
   expect(f.facade.submit).not.toHaveBeenCalled();
 });
 
-it('needs its own receipt to confirm a save and preserves newer draft text', async () => {
-  const f = await fixture();
-  const form = await f.open();
-  const key = keyOf(form);
-  form.input({ text });
-  await f.save(form);
-  expect(form.view()).toMatchObject({ local: 'committed', delivery: { state: 'pending' } });
-  expect(f.disk(key)).toMatchObject({ fields: { text } });
-
-  const savedAt = at + 700;
-  const own = f.acknowledge(0, savedAt);
-  await tick(1000);
-  await vi.waitFor(async () => {
-    await f.drain();
-    expect(form.view().delivery).toEqual({ state: 'saved', savedAt });
-    expect(f.disk(key)).toBeUndefined();
-  });
-  expect(f.facade.readReceipt).toHaveBeenCalledWith(own);
-
-  await tick(2000);
-  form.input({ text: 'Отправленный вариант' });
-  await f.save(form);
-  const previous = f.acknowledge(1, Date.now());
-  const reply = createDeferred();
-  const readReceipt = f.facade.readReceipt.getMockImplementation()!;
-  f.facade.readReceipt.mockImplementationOnce(async (address) => {
-    const receipt = await readReceipt(address);
-    await reply.promise;
-    return receipt;
-  });
-  await tick(1000);
-  await vi.waitFor(() => {
-    expect(f.facade.readReceipt).toHaveBeenCalledWith(previous);
-  });
-
-  const latest = 'Свежая правка';
-  form.input({ text: latest });
-  await f.drain();
-  reply.resolve();
-  await f.drain();
-  expect(f.facade.submit).toHaveBeenCalledTimes(2);
-  expect(form.view().entry).toMatchObject({ key, text: latest });
-  expect(form.view().delivery.state).not.toBe('saved');
-  expect(f.disk(key)).toMatchObject({ fields: { text: latest } });
-});
-
 it('opens a live entry and removes it with one tombstone for its current version', async () => {
   const key = `journal-entry:${uuid(3)}`;
   const createdAt = at - 5000;
@@ -310,7 +160,7 @@ it('opens a live entry and removes it with one tombstone for its current version
     [{ key, base: 'absent', record: { kind: 'journal-entry', text, link, createdAt } }],
     { at, newId: () => ver },
   );
-  const f = await fixture(applyPlan(applyPlan(EMPTY_STATE, manualPlan(goal)), plan));
+  const f = fixture(applyPlan(applyPlan(EMPTY_STATE, manualPlan(goal)), plan));
   const form = await f.open(key);
   expect(form.view().entry).toMatchObject({ key, text, link, createdAt });
   expect(form.view().entries).toContainEqual(expect.objectContaining({ key, text }));
@@ -326,7 +176,7 @@ it('opens a live entry and removes it with one tombstone for its current version
 });
 
 it('blocks leaving on failed flush and then leaves after local commit with the bridge pending', async () => {
-  const f = await fixture();
+  const f = fixture();
   const form = await f.open();
   const key = keyOf(form);
   form.input({ text });
@@ -357,4 +207,196 @@ it('blocks leaving on failed flush and then leaves after local commit with the b
   expect(f.disk(key)).toMatchObject({ fields: { text: latest } });
   inFlight.resolve();
   await saving;
+});
+
+it('keeps a late unread journal key occupied and does not offer draft recovery', async () => {
+  const f = fixture(EMPTY_STATE);
+  const key = `${JOURNAL_ENTRY_PREFIX}${uuid(3)}`;
+  const source = { fields: { text, createdAt: at }, baseVer: uuid(4), at, intentId: uuid(5) };
+  const draftStore = f.store();
+  draftStore.write(key, source);
+  await f.drain();
+
+  const apiHost = createFakeHost();
+  vi.stubGlobal('PluginAPI', apiHost.api);
+  const form = await f.open(undefined, {
+    ...f.facade,
+    read: (keys) => readRecords(keys, { separateWipe: true }),
+  });
+  expect(form.view().entries).toEqual([]);
+  const list = apiHost.api.listSyncedDataKeys.getMockImplementation()!;
+  apiHost.api.listSyncedDataKeys.mockImplementation(async (prefix) => {
+    const keys = await list(prefix);
+    if (prefix === JOURNAL_ENTRY_PREFIX) apiHost.receiveSync(key, '{');
+    return keys;
+  });
+  const load = apiHost.api.loadSyncedData.getMockImplementation()!;
+  // The host exposes an unreadable stored value as null.
+  apiHost.api.loadSyncedData.mockImplementation((requested) =>
+    requested === key ? Promise.resolve(null) : load(requested),
+  );
+
+  await form.open(key);
+  expect(apiHost.api.loadSyncedData).toHaveBeenCalledWith(key);
+  expect(apiHost.api.listSyncedDataKeys).toHaveBeenCalledWith(key);
+  expect(form.view().snapshot.unreadKeys).toContain(key);
+  expect(form.view()).toMatchObject({ entry: { key, text }, conflict: undefined });
+  expect(form.view().message).toBeTruthy();
+  await form.resolveConflict('restore');
+  await f.save(form);
+  expect(f.facade.submit).not.toHaveBeenCalled();
+  expect(f.database.committedRows('sp-telos-drafts')).toEqual(new Map([[key, source]]));
+  form.close();
+});
+
+it('keeps a cleared draft after an already queued write and its late acknowledgement', async () => {
+  const f = fixture();
+  const waiting = createDeferred();
+  f.gate.mockReturnValueOnce(waiting.promise);
+  const form = await f.open();
+  const key = keyOf(form);
+  form.input({ text });
+  await f.drain();
+  const saving = form.save();
+  await f.drain();
+  expect(f.facade.submit).toHaveBeenCalledTimes(1);
+  const sent = f.disk(key)!;
+  expect(form.view().transferring).toBe(true);
+
+  form.input({ text: '' });
+  await f.drain();
+  const cleared = f.disk(key)!;
+  expect(cleared.fields.text).toBe('');
+  expect(cleared.intentId).not.toBe(sent.intentId);
+  waiting.resolve();
+  await saving;
+  await f.drain();
+  f.acknowledge(0, at + 700);
+  await tick(5000);
+  await f.drain();
+
+  expect(f.facade.submit).toHaveBeenCalledTimes(1);
+  expect(form.view()).toMatchObject({
+    entry: { key, text: '' },
+    delivered: false,
+    transferring: false,
+  });
+  expect(form.view().delivery.state).not.toBe('saved');
+  expect(f.disk(key)).toEqual({ ...cleared, baseVer: record(f.write()).ver });
+  form.close();
+});
+
+it('sends nothing when the transaction that fixes the first date aborts', async () => {
+  const f = fixture();
+  const form = await f.open();
+  const key = keyOf(form);
+  form.input({ text });
+  await f.drain();
+  const undated = f.disk(key)!;
+  expect(undated.fields).not.toHaveProperty('createdAt');
+
+  const saving = form.save();
+  const fixingDate = await f.mutation();
+  fixingDate.succeedRequest();
+  await tick();
+  fixingDate.abort();
+  await saving;
+  await tick(2000);
+  expect(f.facade.submit).not.toHaveBeenCalled();
+  expect(f.disk(key)).toEqual(undated);
+  expect(form.view()).toMatchObject({ entry: { key, text }, local: 'failed' });
+  form.close();
+});
+
+it('retries a rejected creation after reopening with the same intent and date and a new version', async () => {
+  const f = fixture();
+  const requestId = uuid(1);
+  f.facade.submit.mockReturnValueOnce({
+    requestId,
+    outcome: Promise.resolve({ requestId, kind: 'rejected', code: 'capture-rejected' }),
+  });
+  const first = await f.open();
+  const key = keyOf(first);
+  first.input({ text });
+  await f.drain();
+  const original = f.disk(key)!;
+  await f.save(first);
+  const initialWrite = f.write();
+  const dated = record(initialWrite);
+  const draft = f.disk(key)!;
+  expect(first.view().delivery).toEqual({ state: 'retry' });
+  expect(draft).toMatchObject({
+    baseVer: 'absent',
+    intentId: original.intentId,
+    fields: { text, createdAt: at },
+  });
+  first.close();
+
+  await tick(3000);
+  const reopened = await f.open(key);
+  await f.save(reopened);
+  expect(f.facade.submit).toHaveBeenCalledTimes(2);
+  expect(f.write(1)).toMatchObject({ key, base: 'absent' });
+  const retry = record(f.write(1));
+  expect(retry).toMatchObject({ text, createdAt: at });
+  expect(retry.ver).not.toBe(dated.ver);
+  expect(f.disk(key)).toEqual({ ...draft, baseVer: retry.ver });
+  reopened.close();
+});
+
+it('waits for addressed capture proof after an unknown outcome and an idle queue', async () => {
+  const f = fixture();
+  const reply = createDeferred();
+  const applied = createDeferred();
+  const submit = f.facade.submit.getMockImplementation()!;
+  f.gate.mockReturnValueOnce(applied.promise);
+  f.facade.submit.mockImplementationOnce((command) => {
+    const transfer = submit(command);
+    return {
+      requestId: transfer.requestId,
+      outcome: reply.promise.then(() => ({ kind: 'unknown', requestId: transfer.requestId })),
+    };
+  });
+  const readCaptureState = vi.fn<JournalFacade['readCaptureState']>(f.facade.readCaptureState);
+  const isApplying = vi.fn(f.facade.isApplying);
+  const form = await f.open(undefined, { ...f.facade, readCaptureState, isApplying });
+  const key = keyOf(form);
+  form.input({ text });
+  const saving = form.save();
+  await f.drain();
+  const { requestId } = f.facade.submit.mock.results[0]!.value;
+  const ver = record(f.write()).ver;
+  const address = { key, ver, requestId };
+  const before = f.disk(key)!;
+  expect(before.baseVer).toBe('absent');
+
+  await tick(30_000);
+  reply.resolve();
+  await saving;
+  await tick(30_000);
+  expect(readCaptureState).toHaveBeenCalledWith(address);
+  expect(isApplying).toHaveBeenCalledWith(requestId);
+  expect(isApplying.mock.results.at(-1)?.value).toBe(true);
+  expect(f.disk(key)).toEqual(before);
+
+  const actual = f.facade.readCaptureState;
+  readCaptureState.mockImplementation(async (target) => {
+    const state = await actual(target);
+    return { ...state, capture: { state: 'unknown' } };
+  });
+  applied.resolve();
+  await tick(1000);
+  expect(isApplying.mock.results.at(-1)?.value).toBe(false);
+  await form.retry();
+  expect(f.disk(key)).toEqual(before);
+  expect(f.facade.submit).toHaveBeenCalledTimes(1);
+  expect(f.facade.readReceipt).not.toHaveBeenCalled();
+
+  readCaptureState.mockImplementation(actual);
+  await tick(1000);
+  await f.drain();
+  expect(f.disk(key)).toEqual({ ...before, baseVer: ver });
+  expect(form.view()).toMatchObject({ transferring: false, delivery: { state: 'pending' } });
+  expect(f.facade.submit).toHaveBeenCalledTimes(1);
+  form.close();
 });

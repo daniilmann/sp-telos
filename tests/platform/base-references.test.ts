@@ -1,12 +1,7 @@
-import type {
-  JournalExecutorApiV1,
-  JournalMessageContextV1,
-  JournalProfileBindingV1,
-} from '@super-productivity/plugin-api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EDIT_INTERVAL_MS } from '../../src/app/commands';
 import { type Plan } from '../../src/core/plan';
-import { canonicalJson, JOURNAL_ENTRY_PREFIX, WIPE_KEY } from '../../src/core/records';
+import { canonicalJson, WIPE_KEY } from '../../src/core/records';
 import { readBaseReferences } from '../../src/platform/base-references';
 import {
   baseAppState,
@@ -15,11 +10,27 @@ import {
   baseTask,
   createDeferred,
   createFakeHost,
-  goalWrite,
   manualPlan,
   stubContextualMessageBridge,
   versionOf,
 } from '../fakes/fake-facade';
+
+import {
+  context,
+  creation,
+  entry,
+  entryKey,
+  executor,
+  expectNoWrite,
+  goal,
+  handoff,
+  journalCommand,
+  profile,
+  rejected,
+  wipe,
+  wipeVer,
+  type JournalCommand,
+} from '../fakes/journal-executor';
 
 const projects = { p: baseProject('p', 'Archived project', true) };
 const tags = { release: baseTag('release', 'Release') };
@@ -101,81 +112,6 @@ describe('Resolve archived objects and tolerate an empty archive read', () => {
     expect(api.persistDataSynced).not.toHaveBeenCalled();
   });
 });
-
-const entryKey = `${JOURNAL_ENTRY_PREFIX}40000000-0000-4000-8000-000000000001`;
-const profile = 'profile-generation-1' as JournalProfileBindingV1;
-const context: JournalMessageContextV1 = { journalBinding: profile };
-const goal = goalWrite(9, 50);
-const wipeVer = versionOf(goal);
-const wipe = canonicalJson({ v: 2, ver: wipeVer, at: 50 });
-
-function entry(id: number, link?: string, previous?: Plan['writes'][number]) {
-  const ver = `40000000-0000-4000-8000-${String(id).padStart(12, '0')}`;
-  return {
-    key: entryKey,
-    base: previous ? versionOf(previous) : 'absent',
-    value: canonicalJson({
-      v: 2,
-      ver,
-      at: id,
-      createdAt: 10,
-      kind: 'journal-entry',
-      text: `Наблюдение ${String(id)}`,
-      link,
-    }),
-  };
-}
-
-const creation = entry(20);
-const journalCommand = (write = creation, expectedWipe = 'absent') =>
-  ({ cmd: 'apply', plan: manualPlan(write), expectedWipe, forceSync: true }) as const;
-type JournalCommand = ReturnType<typeof journalCommand>;
-
-async function executor(entries: Record<string, string> = {}, version = 1, includeV1 = true) {
-  const host = createFakeHost({ entries });
-  let activeBinding = profile;
-  const validateJournalProfileBinding = vi.fn<
-    JournalExecutorApiV1['validateJournalProfileBinding']
-  >((binding) => Promise.resolve(version === 1 && binding === activeBinding));
-  const captureJournalWrite = vi.fn<JournalExecutorApiV1['captureJournalWrite']>(
-    (binding, request) => {
-      if (binding !== activeBinding || version !== 1)
-        return Promise.resolve({ state: 'rejected', code: 'profile-precondition' });
-      if (host.committed().entries[request.key] === request.value)
-        return Promise.resolve({ state: 'unknown' });
-      host.receiveSync(request.key, request.value);
-      return Promise.resolve({ state: 'committed', transferred: 1 });
-    },
-  );
-  const v1 = { validateJournalProfileBinding, captureJournalWrite };
-  vi.stubGlobal('PluginAPI', { ...host.api, ...(includeV1 && v1) });
-  await import('../../src/plugin');
-  await host.ready();
-  const submit = (command: JournalCommand & { paceEditing?: true }) =>
-    host
-      .deliver({ ...command, requestId: crypto.randomUUID() }, context)
-      .catch((error: unknown) => error);
-  return {
-    ...host,
-    ...v1,
-    submit,
-    rotate: () => {
-      activeBinding = 'profile-generation-2' as JournalProfileBindingV1;
-    },
-  };
-}
-
-const rejected = (code: string) => ({ kind: 'rejected', code });
-const handoff = (write: Plan['writes'][number]) => ({
-  kind: 'handoff',
-  handoff: { transferred: 1, total: 1, writes: [write] },
-});
-
-function expectNoWrite(host: Awaited<ReturnType<typeof executor>>) {
-  expect(host.captureJournalWrite).not.toHaveBeenCalled();
-  expect(host.api.persistDataSynced).not.toHaveBeenCalled();
-  expect(host.api.triggerSync).not.toHaveBeenCalled();
-}
 
 it('J03–J05 replaces all journal link kinds and removes a dangling link without touching goals or tasks', async () => {
   const objectiveKey = 'objective:40000000-0000-4000-8000-000000000002';
@@ -272,6 +208,7 @@ it.each([
   'J10 observes expectedWipe using exact list and direct read: %s',
   async (label, listed, raw, expected, allowed) => {
     const host = await executor();
+    if (typeof raw === 'string') host.receiveSync(WIPE_KEY, raw);
     const list = host.api.listSyncedDataKeys.getMockImplementation()!;
     const load = host.api.loadSyncedData.getMockImplementation()!;
     host.api.listSyncedDataKeys.mockImplementation(async (prefix) => {
