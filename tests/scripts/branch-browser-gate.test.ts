@@ -24,6 +24,7 @@ const workflowFile = new URL('../../.github/workflows/plugin-api-branch-gate.yml
 const branch = parse(readFileSync(workflowFile, 'utf8')) as {
   on: { push: { branches: string[] }; workflow_dispatch?: unknown };
   jobs: Record<string, Job>;
+  env: Record<string, string>;
 };
 const pack = /^npm run pack\b/m;
 const stand = /^npm run test:e2e\b/m;
@@ -39,10 +40,12 @@ function checkRequiredStep(job: Job, command: RegExp): Step {
   return step!;
 }
 
-it('routes pushes and manual runs on the journal branch to all three jobs', () => {
-  const ref = "github.ref == 'refs/heads/codex/manual-journal'";
-  expect(branch.on.push.branches).toEqual(['codex/manual-journal']);
+it('routes pushes and manual runs on the assistant workflow branch to all three jobs', () => {
+  const ref = "github.ref == 'refs/heads/codex/assistant-workflow'";
+  expect(branch.on.push.branches).toEqual(['codex/assistant-workflow']);
   expect(branch.on).toHaveProperty('workflow_dispatch');
+  expect(branch.env.FORK_SHA).toBe('d9f86790bde556f54ceb8306576030dcc3a8dde9');
+  expect(branch.env.PACKAGE_VERSION).toBe('20.0.0-fork.9');
   expect(branch.jobs['package-types']?.if).toBe(ref);
   expect(branch.jobs['fork-web']?.if).toBe(ref);
   expect(branch.jobs['branch-gate']?.if).toBe(`always() && ${ref}`);
