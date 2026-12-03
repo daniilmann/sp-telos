@@ -1,23 +1,24 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   JournalDraftConnectionV1,
-  JournalDraftGrantV1,
-  JournalDraftOperationV1,
   JournalProfileBindingV1,
   JournalProfileCapabilityV1,
-  JournalViewApiV1,
+  JournalReceiptV1,
 } from '@super-productivity/plugin-api';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createJournalEditor } from '../../src/app/journal-editor';
+import type { SaveStatus } from '../../src/app/save-status';
 import { EMPTY_STATE } from '../../src/core/plan';
 import { createDraftStore } from '../../src/platform/draft-store';
 import { draftWipeFor } from '../../src/platform/draft-wipe';
 import { createJournalHost } from '../../src/platform/journal-drafts';
 import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
+import { createDeferred } from '../fakes/fake-facade';
 import {
   createJournalHost as createJournalFacade,
   journalWriteRecord,
 } from '../fakes/journal-editor-facade';
+import { createJournalViewApi, journalDraftDatabaseName } from '../fakes/journal-view-api';
 
 vi.mock('../../src/platform/iframe-messaging', () => ({
   send: vi.fn(),
@@ -30,7 +31,6 @@ const id = '10000000-0000-4000-8000-000000000001';
 const goalKey = `annual-goal:${id}`;
 const krKey = `kr:${id}`;
 const journalKey = `journal-entry:${id}`;
-const databaseName = 'sp-telos-drafts';
 const goal = { fields: { action: 'edit', statement: 'Черновик цели' }, baseVer: 'absent', at: 1 };
 const kr = { ...goal, fields: { action: 'edit', statement: 'Черновик КР' } };
 const journal = { ...goal, fields: { text: 'Прежний текст' }, intentId: id };
@@ -39,7 +39,7 @@ const ready = { version: 1, state: 'ready', binding, sync: 'paused' } as const;
 
 function fixture() {
   const database = createFakeDraftDatabase();
-  const disk = () => database.committedRows(databaseName);
+  const disk = () => database.committedRows(journalDraftDatabaseName);
   async function commit<T>(work: Promise<T>) {
     await vi.advanceTimersByTimeAsync(0);
     for (const transaction of database.mutations) {
@@ -63,80 +63,112 @@ function fixture() {
   return { database, disk, commit, seed };
 }
 
-function v1Host(factory: Pick<IDBFactory, 'open'>, current: () => JournalProfileCapabilityV1) {
-  const databases = new Map<JournalProfileBindingV1, Promise<IDBDatabase>>();
-  const reservations = new Map<
-    JournalDraftGrantV1,
-    { binding: JournalProfileBindingV1; operation: JournalDraftOperationV1; db: IDBDatabase }
-  >();
-  let nextGrant = 0;
-  function isAdmitted(admitted: JournalProfileBindingV1) {
-    const capability = current();
-    return capability.state === 'ready' && capability.binding === admitted;
-  }
-  const getJournalCaptureState = vi.fn<JournalViewApiV1['getJournalCaptureState']>();
-  const getJournalSaveReceipt = vi.fn<JournalViewApiV1['getJournalSaveReceipt']>();
-  const api = {
-    getJournalProfileCapability: () => Promise.resolve(current()),
-    async openJournalDraftConnection(admitted) {
-      if (!isAdmitted(admitted)) return null;
-      if (!databases.has(admitted)) {
-        const opening = factory.open(databaseName);
-        databases.set(
-          admitted,
-          new Promise<IDBDatabase>((resolve) => {
-            opening.onsuccess = () => {
-              resolve(opening.result);
-            };
-          }),
-        );
-      }
-      await databases.get(admitted);
-      return isAdmitted(admitted) ? (`connection-${admitted}` as JournalDraftConnectionV1) : null;
-    },
-    reserveJournalDraftGrant: vi.fn<JournalViewApiV1['reserveJournalDraftGrant']>(
-      async (admitted, opened, operation) => {
-        const db = await databases.get(admitted);
-        if (!db || !isAdmitted(admitted) || opened !== `connection-${admitted}`) return null;
-        const grant = `grant-${String(++nextGrant)}` as JournalDraftGrantV1;
-        reservations.set(grant, { binding: admitted, operation, db });
-        return grant;
-      },
-    ),
-    consumeJournalDraftGrant(admitted, reserved) {
-      const next = reservations.get(reserved);
-      if (!next || next.binding !== admitted || !isAdmitted(admitted)) return null;
-      reservations.delete(reserved);
-      const reads = ['read', 'list', 'wipe-snapshot'];
-      return next.db.transaction(
-        'drafts',
-        reads.includes(next.operation.kind) ? 'readonly' : 'readwrite',
-      );
-    },
-    releaseJournalDraftGrant: vi.fn<JournalViewApiV1['releaseJournalDraftGrant']>(() =>
-      Promise.resolve('settled'),
-    ),
-    reportJournalDraftGrant: vi.fn<JournalViewApiV1['reportJournalDraftGrant']>(() =>
-      Promise.resolve('settled'),
-    ),
-    getJournalCaptureState,
-    getJournalSaveReceipt,
-  } satisfies JournalViewApiV1;
-  return api;
-}
-
 beforeEach(() => vi.useFakeTimers({ now: 1 }));
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
+it.each(['before reply delivery', 'after deletion opens'] as const)(
+  'handles a held V1 receipt when the binding is cut off %s',
+  async (order) => {
+    const { database, commit, disk, seed } = fixture();
+    await seed();
+    const admitted: JournalProfileCapabilityV1 = { ...ready, sync: 'ready' };
+    let mode: JournalProfileCapabilityV1 = admitted;
+    const api = createJournalViewApi(database.factory, () => mode);
+    const host = createJournalHost(api);
+    const { facade, acknowledge } = createJournalFacade(EMPTY_STATE);
+    const release = createDeferred();
+    const issued = vi.fn<(receipt: JournalReceiptV1) => void>();
+    api.getJournalSaveReceipt.mockImplementation(async (requestBinding, address) => {
+      if (mode.state !== 'ready' || mode.binding !== requestBinding)
+        return { address, sync: 'ok', receipt: { state: 'unknown' } };
+      const receipt = await facade.readReceipt(address);
+      issued(receipt);
+      await release.promise;
+      return receipt;
+    });
+    const confirmations: SaveStatus[] = [];
+    const editor = createJournalEditor({
+      ...host,
+      facade: {
+        ...host.facade,
+        read: facade.read,
+        readWipe: facade.readWipe,
+        submit: facade.submit,
+      },
+      now: Date.now,
+      newId: randomUUID,
+      onChange() {
+        const status = editor.view().delivery;
+        if (status.state === 'saved') confirmations.push(status);
+      },
+    });
+    await editor.open();
+    editor.input({ text: 'Итог дня — проверить расчёты 📝' });
+    await commit(editor.save());
+    const savedAt = Date.now();
+    const address = acknowledge(0, savedAt);
+    const { key } = address;
+    const { value } = facade.submit.mock.calls[0]![0].plan.writes[0]!;
+    const valueSha256 = createHash('sha256').update(value, 'utf8').digest('hex');
+    const draft = disk().get(key);
+    expect(draft).toMatchObject({ baseVer: address.ver, intentId: expect.any(String) });
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(issued).toHaveBeenCalledWith({
+        address,
+        sync: 'ok',
+        receipt: { state: 'saved', savedAt, valueSha256 },
+      });
+    });
+    expect(api.getJournalSaveReceipt).toHaveBeenCalledExactlyOnceWith(binding, address);
+    expect(editor.view().delivery).toEqual({ state: 'pending' });
+
+    const opened = vi.fn();
+    database.beforeNextReadwrite(opened);
+    // Same-profile import changes the binding while preserving the committed journal snapshot.
+    if (order === 'before reply delivery')
+      mode = { ...admitted, binding: 'imported-binding' as JournalProfileBindingV1 };
+    release.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    if (order === 'before reply delivery') {
+      expect((await facade.read([key])).entries[key]).toBe(value);
+      expect(opened).not.toHaveBeenCalled();
+      expect(disk().get(key)).toEqual(draft);
+      editor.close();
+      expect(confirmations).toEqual([]);
+    } else {
+      expect(editor.view().delivery).toEqual({ state: 'saved', savedAt });
+      const removing = database.mutations.find(({ finished }) => !finished)!;
+      expect(removing.pendingKeys).toEqual([key]);
+      mode = { version: 1, state: 'closed', reason: 'transition' };
+      removing.succeedRequest();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(disk().get(key)).toEqual(draft);
+      expect(editor.view().local).toBe('committed');
+      removing.complete();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.reportJournalDraftGrant).toHaveBeenLastCalledWith(
+        binding,
+        expect.any(String),
+        'complete',
+      );
+      expect(disk().has(key)).toBe(false);
+      expect(editor.view().local).toBe('idle');
+      editor.close();
+    }
+  },
+);
+
 it('uses V1 grants for existing local drafts and wipe when sync is paused', async () => {
   const { database, commit, disk, seed } = fixture();
   await seed();
   const open = vi.fn(database.factory.open);
   vi.stubGlobal('indexedDB', { open });
-  const api = v1Host(database.factory, () => ready);
+  const api = createJournalViewApi(database.factory, () => ready);
   const host = createJournalHost(api);
   expect(await host.readAccess()).toBe('local');
   const drafts = host.knownDrafts;
@@ -172,7 +204,7 @@ it('saves the next input in the same journal document after its first sync admis
   const { database, commit, disk, seed } = fixture();
   await seed();
   let mode: JournalProfileCapabilityV1 = ready;
-  const host = createJournalHost(v1Host(database.factory, () => mode));
+  const host = createJournalHost(createJournalViewApi(database.factory, () => mode));
   const { facade } = createJournalFacade(EMPTY_STATE);
   const editor = createJournalEditor({ ...host, facade, now: Date.now, newId: randomUUID });
 
@@ -207,7 +239,7 @@ it('resumes autosave after a temporary loss of journal access during refresh', a
   const { database, commit, disk, seed } = fixture();
   await seed();
   let mode: JournalProfileCapabilityV1 = ready;
-  const host = createJournalHost(v1Host(database.factory, () => mode));
+  const host = createJournalHost(createJournalViewApi(database.factory, () => mode));
   const { facade } = createJournalFacade(EMPTY_STATE);
   const options = { ...host, facade, now: Date.now, newId: randomUUID };
   const original = createJournalEditor(options);
@@ -260,7 +292,7 @@ it.each(['ownership', 'scope', 'transition'] as const)(
     const open = vi.fn(database.factory.open);
     vi.stubGlobal('indexedDB', { open });
     let mode: JournalProfileCapabilityV1 = { version: 1, state: 'closed', reason };
-    const api = v1Host(database.factory, () => mode);
+    const api = createJournalViewApi(database.factory, () => mode);
     const host = createJournalHost(api);
     const drafts = host.knownDrafts;
     expect(await host.readAccess()).toBe('memory');
@@ -298,7 +330,7 @@ it('keeps journal input in memory when the host returns an unsupported capabilit
   const open = vi.fn(database.factory.open);
   vi.stubGlobal('indexedDB', { open });
   const future = { ...ready, version: 2 } as unknown as JournalProfileCapabilityV1;
-  const api = v1Host(database.factory, () => future);
+  const api = createJournalViewApi(database.factory, () => future);
   const openJournalDraftConnection = vi.spyOn(api, 'openJournalDraftConnection');
   const host = createJournalHost(api);
   const { facade } = createJournalFacade(EMPTY_STATE);
