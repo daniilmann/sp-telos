@@ -33,6 +33,10 @@ def required_scenarios:
       "Record measurements and read them on two devices",
       "Keep a visible measurement unconfirmed when its receipt is unavailable"
     ],
+    "quarter-review.spec.ts": [
+      "Show recorded facts at quarter close",
+      "Refresh quarter facts on two devices"
+    ],
     "journal-entries.spec.ts": [
       "Create a journal entry and read it on a second client",
       "Keep a journal reference through archive and backup import",

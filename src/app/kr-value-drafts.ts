@@ -1,3 +1,4 @@
+import { compareKrFacts, readFact } from '../core/kr-measurements';
 import { isPlan, type Plan, type PlanState } from '../core/plan';
 import * as records from '../core/records';
 import type { Draft, DraftStore } from '../platform/draft-store';
@@ -12,13 +13,6 @@ export interface KrValueDraft {
   readonly expectedWipe: string;
   draft: Draft;
   readonly sent?: { plan: Plan; write: Plan['writes'][number]; ver: string };
-}
-
-function readFact(key: string, raw: string) {
-  const decoded = records.decodeRecord(key, raw);
-  return decoded.ok && 'kind' in decoded.value && decoded.value.kind === 'kr-value'
-    ? { ...decoded.value, key }
-    : undefined;
 }
 
 export function readDraft(key: string, draft?: Draft): KrValueDraft | undefined {
@@ -56,5 +50,5 @@ export function readMeasurements(krKey: string, entries?: PlanState['entries']) 
       const fact = readFact(key, raw);
       return fact?.krKey === krKey ? [fact] : [];
     })
-    .sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
+    .sort(compareKrFacts);
 }

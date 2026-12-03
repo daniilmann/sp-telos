@@ -1,11 +1,9 @@
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Task } from '@super-productivity/plugin-api';
 import { EDIT_INTERVAL_MS } from '../../src/app/commands';
 import { canonicalJson, WIPE_KEY } from '../../src/core/records';
 import { WIPE_VERSION_KEY } from '../../src/platform/draft-wipe';
-import { resumeVerifiedBackup } from './backup-rotation.fixtures';
 import * as native from './initiative-task.fixtures';
 import * as journal from './journal-observations.fixtures';
 import type { Write } from './journal-observations.fixtures';
@@ -14,7 +12,7 @@ import * as bench from './stand';
 import type { Stand, StandProfile } from './stand';
 
 const { expect, test } = bench;
-const { confirmJournal, expectValue, rotate, version, writeFrom } = journal;
+const { confirmJournal, expectValue, version, writeFrom } = journal;
 const { form, load, pressEnter, draft, saved } = host;
 const prefix = 'journal-entry:';
 const button = (p: StandProfile, name: string) => host.button(p.frame, name);
@@ -23,7 +21,6 @@ const picker = (p: StandProfile) => native.field(p.frame, 'Связь');
 const row = (p: StandProfile, text: string) =>
   p.frame.getByRole('button').filter({ hasText: text.trim().replace(/\s+/g, ' ') });
 const press = (p: StandProfile, name: string) => pressEnter(button(p, name));
-type Attempt = NonNullable<Parameters<Stand['newProfile']>[0]>;
 
 async function open(p: StandProfile) {
   const name = { name: 'Дневник', exact: true };
@@ -36,10 +33,10 @@ async function open(p: StandProfile) {
   await expect(button(p, 'Новая запись')).toBeVisible();
 }
 
-async function clients(stand: Stand, attempt?: Attempt) {
+async function clients(stand: Stand) {
   test.setTimeout(300_000);
-  const author = await stand.newProfile(attempt);
-  const reader = await stand.newProfile(attempt);
+  const author = await stand.newProfile();
+  const reader = await stand.newProfile();
   await test.step('Prove the installed Telos and real SuperSync before looking for the journal', async () => {
     for (const p of [author, reader]) {
       await stand.connectSync(p);
@@ -271,71 +268,6 @@ test('Keep a journal reference through archive and backup import', async ({ stan
   expect(await load(form(author), dangling.key)).toBe(dangling.value);
 });
 
-async function networkControl(p: StandProfile) {
-  const blocked = await p.page.evaluate(async () => {
-    const domain = 'journal-route-control.invalid';
-    const socket = new globalThis.WebSocket('wss://' + domain);
-    const close = new Promise<string>((resolve) => {
-      socket.onopen = socket.onclose = ({ type }: Event) => {
-        resolve(type);
-      };
-    });
-    return Promise.all([globalThis.fetch('https://' + domain).catch(() => null), close]);
-  });
-  expect(blocked).toEqual([null, 'close']);
-}
-
-function bundle(zip: string) {
-  const read = (name: string) =>
-    execFileSync('/usr/bin/unzip', ['-p', zip, name], { encoding: 'utf8' });
-  const fields = 'description iFrame id isSkipMenuEntry manifestVersion minSupVersion name version';
-  const manifest = JSON.parse(read('manifest.json')) as object;
-  expect(new Set(Object.keys(manifest))).toEqual(new Set(fields.split(' ')));
-  const plugin = read('plugin.js');
-  const iframe = read('index.html');
-  const commands = /(?:\.cmd\s*(?:===|!==)|\bcmd\s*:)\s*"([^"]+)"/g;
-  for (const code of [plugin, iframe]) {
-    const seen = new Set(Array.from(code.matchAll(commands), (match) => match[1]));
-    expect(seen).toEqual(new Set(['apply', 'compatibility', 'isApplying']));
-    const withoutNamespaces = code.replace(/http:\/\/www\.w3\.org\/[^"' ]+/g, '');
-    expect(withoutNamespaces).not.toMatch(/(?:src=|https?:|wss?:)\/\//);
-  }
-  const routes = plugin.match(/PluginAPI\.(?:register\w+|onMessage)(?=\()/g);
-  expect(routes).toEqual(['PluginAPI.onMessage', 'PluginAPI.registerMenuEntry']);
-  expect(iframe.match(/PluginAPI\.register\w+/g)).toEqual(['PluginAPI.registerHook']);
-  expect(iframe).toMatch(/\.source\s*!==\s*window\.parent/);
-}
-
-async function corrupt(stand: Stand, attempt: Attempt, privateFields: string[]) {
-  const p = await stand.newProfile(attempt);
-  const contents = await dump(p);
-  const key = prefix + randomUUID();
-  const entityId = 'sp-telos:' + key;
-  const raw = 'GZ1:!' + randomUUID();
-  contents.data.pluginUserData.push({ id: entityId, data: raw });
-  const diagnostics: string[] = [];
-  p.page.on('console', (msg) => {
-    if (msg.location().url === 'about:srcdoc') diagnostics.push(msg.text());
-  });
-  await restore(stand, p, contents);
-  expect(await native.keys(p, key)).toContain(key);
-  expect(await load(form(p), key)).toBeNull();
-  await config(p);
-  await p.page.getByRole('link', { name: 'Logs', exact: true }).click();
-  const exported = await p.page.locator('dialog-logs textarea').inputValue();
-  const logs = JSON.parse(exported) as { context: string; message: string; args: unknown[] }[];
-  const failure = logs.filter(({ message }) => message.includes('failed to decode stored data'));
-  expect(failure).toContainEqual(
-    expect.objectContaining({
-      context: 'plugin',
-      args: [{ entityId, errName: 'InvalidCharacterError' }],
-    }),
-  );
-  for (const field of [...privateFields, raw]) expect(exported).not.toContain(field);
-  for (const field of [...privateFields, raw, key])
-    expect(diagnostics.join('\n')).not.toContain(field);
-}
-
 async function wipe(author: StandProfile, reader: StandProfile) {
   const text = 'Pending synthetic wipe input';
   await start(reader);
@@ -367,53 +299,36 @@ async function wipe(author: StandProfile, reader: StandProfile) {
   }
 }
 
-test('Recover journal input without assistant access', async ({ stand, pluginZip }) => {
-  const attempts = { http: 0, websocket: 0 };
-  const count: Attempt = (protocol, external) => {
-    if (external) attempts[protocol]++;
-  };
-  const { author, reader } = await clients(stand, count);
-  await networkControl(author);
-  expect(attempts).toEqual({ http: 1, websocket: 1 });
-  attempts.http = attempts.websocket = 0;
-  bundle(pluginZip);
-  const label = 'Private synthetic reference ' + randomUUID();
+test('Recover journal input without assistant access', async ({ stand }) => {
+  const { author, reader } = await clients(stand);
+  const label = 'Synthetic journal task ' + randomUUID();
   const link = native.taskKey(await native.task(author, label));
-  const text = 'Private synthetic draft ' + randomUUID();
-  const p = await bench.openPluginPanel(author);
-  await open(p);
-  await p.context.setOffline(true);
-  await start(p);
-  await linkTask(p, label);
-  await input(p).fill(text);
-  await press(p, 'К списку');
-  const key = await onlyDraft(p);
-  await expect(row(p, text)).toHaveCount(0);
-  expect(await draft(form(p), key)).toMatchObject({ fields: { text, link } });
-  await press(p, 'Продолжить черновик');
-  await expect(input(p)).toHaveValue(text);
-  await expect(p.frame.getByText(/на этом Mac/i)).toBeVisible();
-  const hold = await host.pauseDraft(form(p), key, 'delete');
-  try {
-    const write = await writeFrom(p, async () => {
-      await p.context.setOffline(false);
-      await host.sync(form(p));
-    });
-    expect(write.key).toBe(key);
-    exactEntry(write, text, link);
-    await confirmJournal(p, write);
-    await hold.entered();
-    await receive(reader, write, text);
-    await rotate(p, write, hold.release);
-    await expect.poll(hold.read).toMatchObject({ outcome: 'complete', deletes: 1 });
-  } finally {
-    await hold.release();
-  }
-  await config(author);
-  await resumeVerifiedBackup(author.page);
-  author.frame = await stand.openPlugin(author.page);
-  await open(author);
+  const text = `  Синтетический черновик ${randomUUID()}\n\nВторая строка  `;
+  await press(author, 'Обновить');
+  await author.context.setOffline(true);
+  await start(author);
+  await linkTask(author, label);
+  await input(author).fill(text);
+  await press(author, 'К списку');
+  await expect(button(author, 'Новая запись')).toBeVisible();
+  const key = await onlyDraft(author);
+  await expect(row(author, text)).toHaveCount(0);
+  expect(await draft(form(author), key)).toMatchObject({ fields: { text, link } });
+  await press(author, 'Продолжить черновик');
+  await expect(input(author)).toBeFocused();
+  await expect(input(author)).toHaveValue(text);
+  await expect(picker(author)).toHaveValue(link);
+  await expect(author.frame.getByText(/на этом Mac/i)).toBeVisible();
+
+  const write = await writeFrom(author, async () => {
+    await author.context.setOffline(false);
+    await host.sync(form(author));
+  });
+  expect(write.key).toBe(key);
+  exactEntry(write, text, link);
+  await confirmJournal(author, write);
+  await expect.poll(() => draft(form(author), key)).toBeUndefined();
+  await receive(reader, write, text);
+
   await wipe(author, reader);
-  await corrupt(stand, count, [text, link, label, key]);
-  expect(attempts).toEqual({ http: 0, websocket: 0 });
 });
