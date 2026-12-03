@@ -143,13 +143,15 @@ function FactRows({
     <>
       {rows.length > 0 && <ul class="list">{rows}</ul>}
       {journal && (
-        <div
-          data-planner-kr-block={journal.id}
-          aria-hidden="true"
-          style={{ height: `${String(journal.height)}px`, flexShrink: 0 }}
-        />
+        <details>
+          <summary>Журнал предложений</summary>
+          <div
+            data-planner-kr-block={journal.id}
+            aria-hidden="true"
+            style={{ height: `${String(journal.height)}px`, flexShrink: 0 }}
+          />
+        </details>
       )}
-      {state === 'incomplete' && <p role="status">Защищённые измерения прочитаны не полностью.</p>}
       {rows.length === 0 && emptyReason === 'partial' && <p>Данных о фактах недостаточно.</p>}
       {rows.length === 0 &&
         emptyReason === 'absent' &&
