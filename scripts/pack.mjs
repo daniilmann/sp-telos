@@ -1,7 +1,7 @@
 // Packs dist/ into sp-telos.zip from a closed list of files and verifies the result.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, readFileSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { ZIP_FILES, checkFileSet, checkManifest, parseImageVersion } from './bundle-checks.mjs';
 
@@ -39,8 +39,17 @@ if (process.env.GITHUB_REF_TYPE === 'tag') {
   );
 }
 
+const zipTime = new Date('2000-01-01T00:00:00Z');
+for (const file of ZIP_FILES) {
+  const path = join(dist, file);
+  chmodSync(path, 0o644);
+  utimesSync(path, zipTime, zipTime);
+}
 rmSync(zip, { force: true });
-execFileSync('/usr/bin/zip', ['-X', '-q', zip, ...ZIP_FILES], { cwd: dist });
+execFileSync('/usr/bin/zip', ['-X', '-q', zip, ...ZIP_FILES], {
+  cwd: dist,
+  env: { ...process.env, TZ: 'UTC' },
+});
 
 const listed = execFileSync('/usr/bin/unzip', ['-Z1', zip], { encoding: 'utf8' })
   .split('\n')
