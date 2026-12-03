@@ -48,7 +48,7 @@ for (const file of ZIP_FILES) {
 rmSync(zip, { force: true });
 execFileSync('/usr/bin/zip', ['-X', '-q', zip, ...ZIP_FILES], {
   cwd: dist,
-  env: { ...process.env, TZ: 'UTC' },
+  env: { TZ: 'UTC' },
 });
 
 const listed = execFileSync('/usr/bin/unzip', ['-Z1', zip], { encoding: 'utf8' })

@@ -47,18 +47,18 @@ describe('pack', () => {
             : `fixture ${file}\n`,
         );
       }
-      const pack = (timezone: string, mode: number, date: Date) => {
+      const pack = (timezone: string, mode: number, date: Date, zipopt = '') => {
         for (const file of ZIP_FILES) {
           const path = join(root, 'dist', file);
           chmodSync(path, mode);
           utimesSync(path, date, date);
         }
-        const env = { ...process.env, TZ: timezone, GITHUB_REF_TYPE: '' };
+        const env = { ...process.env, TZ: timezone, GITHUB_REF_TYPE: '', ZIP: '', ZIPOPT: zipopt };
         execFileSync(process.execPath, [join(root, 'scripts', 'pack.mjs')], { env });
         return readFileSync(join(root, 'sp-telos.zip'));
       };
       const first = pack('America/Los_Angeles', 0o755, new Date('2022-05-01T12:34:56Z'));
-      const second = pack('Asia/Tokyo', 0o600, new Date('2024-09-10T01:02:04Z'));
+      const second = pack('Asia/Tokyo', 0o600, new Date('2024-09-10T01:02:04Z'), '-0');
       expect(second.equals(first)).toBe(true);
       writeFileSync(join(root, 'dist', 'assistant', 'ui.js'), 'changed content\n');
       expect(pack('UTC', 0o644, new Date('2022-05-01T12:34:56Z')).equals(first)).toBe(false);
