@@ -519,15 +519,23 @@ jobs:
           existing="$(get_tag_releases)"
           [[ "$existing" == '[]' ]] || fail 'A Release for this tag already exists.'
           verify_remote_tag
-          url="$(gh release create "$tag" "$zip" --repo "$GITHUB_REPOSITORY" \
-            --title "$tag" --notes '' --target "$GITHUB_SHA" --verify-tag --draft)"
+          gh release create "$tag" "$zip" --repo "$GITHUB_REPOSITORY" \
+            --title "$tag" --notes '' --target "$GITHUB_SHA" --verify-tag --draft
 
-          uploaded="$(get_tag_releases)"
-          jq -e --arg url "$url" --arg digest "sha256:$ZIP_SHA256" --argjson size "$size" '
-            length == 1 and (.[0] | .html_url == $url and .draft == true and .prerelease == false
-              and (.body // "") == "" and (.assets | length) == 1
-              and (.assets[0] | .name == "sp-telos.zip" and .state == "uploaded"
-                and .size == $size and .digest == $digest))' <<< "$uploaded" > /dev/null ||
-            fail 'The uploaded Release does not match the verified draft and ZIP.'
+          verified=false
+          for attempt in 1 2 3 4 5; do
+            if uploaded="$(get_tag_releases)" &&
+              jq -e --arg tag "$tag" --arg digest "sha256:$ZIP_SHA256" --argjson size "$size" '
+                length == 1 and (.[0] | .tag_name == $tag
+                  and .draft == true and .prerelease == false and (.body // "") == ""
+                  and (.assets | type == "array" and length == 1)
+                  and (.assets[0] | .name == "sp-telos.zip" and .state == "uploaded"
+                    and .size == $size and .digest == $digest))' <<< "$uploaded" > /dev/null; then
+              verified=true
+              break
+            fi
+            if (( attempt < 5 )); then sleep 2; fi
+          done
+          [[ "$verified" == true ]] || fail 'The uploaded Release metadata did not match the verified draft and ZIP after 5 attempts.'
           verify_remote_tag
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
