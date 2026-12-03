@@ -348,9 +348,7 @@ export function createWeeklyTaskOverview({
       };
       let hostView: WeeklyTaskOverviewView;
       try {
-        const overview = await readOverview();
-        if (!isCurrent()) return;
-        const links = await readLinks();
+        const [overview, links] = await Promise.all([readOverview(), readLinks()]);
         if (!isCurrent()) return;
         hostView = projectWeeklyTaskOverview(overview, links);
       } catch {

@@ -2,6 +2,7 @@ import { PluginHooks, type PluginHookHandler } from '@super-productivity/plugin-
 import type { ComponentProps, VNode } from 'preact';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import type { App } from '../../src/ui/App';
+import type { WeeklyOverviewRead } from '../../src/app/weekly-task-overview';
 import type { Command, CompatibilityQuery } from '../../src/app/commands';
 import { createDraftStore, type Draft } from '../../src/platform/draft-store';
 import type { ReadSnapshot } from '../../src/platform/facade';
@@ -128,6 +129,7 @@ afterEach(() => {
 
 interface Options {
   denyHook?: PluginHooks;
+  readWeeklyOverview?: () => Promise<WeeklyOverviewRead>;
   context?: { host: FakeHost; database: ReturnType<typeof createFakeDraftDatabase> };
 }
 
@@ -255,6 +257,10 @@ export async function fixture(
       },
     };
   });
+  if (options?.readWeeklyOverview) {
+    const weekly = await import('../../src/platform/weekly-tasks');
+    vi.spyOn(weekly, 'bindWeeklyTaskReader').mockReturnValue(options.readWeeklyOverview);
+  }
   beforeView?.(host);
   await import('../../src/ui');
   preact.render();

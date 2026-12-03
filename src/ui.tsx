@@ -213,6 +213,7 @@ function View() {
     function closeQuarter() {
       if (!quarterOpen) return;
       quarterOpen = false;
+      if (boundary !== undefined && boundary <= now()) refresh();
       routeBoundary = dataSource.readNumber;
       setQuarter((route) =>
         route.screen === 'quarter'
