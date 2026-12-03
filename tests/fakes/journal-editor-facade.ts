@@ -7,6 +7,7 @@ import type {
 } from '@super-productivity/plugin-api';
 import { vi } from 'vitest';
 import type { JournalApplyCommand, JournalApplyOutcome } from '../../src/app/journal-apply';
+import type { JournalFacade } from '../../src/app/journal-delivery';
 import { applyPlan, classifyPlan, type Plan, type PlanState } from '../../src/core/plan';
 import { decodeRecord } from '../../src/core/records';
 import { inspectRecords, type ReadSnapshot } from '../../src/platform/facade';
@@ -18,7 +19,7 @@ export type JournalTestFacade = {
     outcome: Promise<JournalApplyOutcome>;
   };
   readWipe(): Promise<string | undefined>;
-  readReceipt(address: JournalCaptureAddressV1): Promise<JournalReceiptV1>;
+  readReceipt: JournalFacade['readReceipt'];
   isApplying(requestId: string): boolean;
   readCaptureState(address: JournalCaptureAddressV1): Promise<JournalCaptureStateV1>;
 };
@@ -78,9 +79,12 @@ export function createJournalHost(initial: PlanState) {
     }),
     readReceipt: vi.fn<JournalTestFacade['readReceipt']>((address) =>
       Promise.resolve({
-        address,
-        sync: 'ok',
-        receipt: transferFor(address)?.receipt ?? { state: 'unknown' },
+        reply: {
+          address,
+          sync: 'ok',
+          receipt: transferFor(address)?.receipt ?? { state: 'unknown' },
+        },
+        isBindingCurrent: () => true,
       }),
     ),
     isApplying: (requestId) => transfers.get(requestId)?.capture.state === 'pending',

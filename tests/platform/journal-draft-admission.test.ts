@@ -69,7 +69,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(['before reply delivery', 'after deletion opens'] as const)(
+it.each(['before reply delivery', 'during the snapshot read', 'after deletion opens'] as const)(
   'handles a held V1 receipt when the binding is cut off %s',
   async (order) => {
     const { database, commit, disk, seed } = fixture();
@@ -84,10 +84,10 @@ it.each(['before reply delivery', 'after deletion opens'] as const)(
     api.getJournalSaveReceipt.mockImplementation(async (requestBinding, address) => {
       if (mode.state !== 'ready' || mode.binding !== requestBinding)
         return { address, sync: 'ok', receipt: { state: 'unknown' } };
-      const receipt = await facade.readReceipt(address);
-      issued(receipt);
+      const { reply } = await facade.readReceipt(address);
+      issued(reply);
       await release.promise;
-      return receipt;
+      return reply;
     });
     const confirmations: SaveStatus[] = [];
     const editor = createJournalEditor({
@@ -128,18 +128,38 @@ it.each(['before reply delivery', 'after deletion opens'] as const)(
 
     const opened = vi.fn();
     database.beforeNextReadwrite(opened);
+    const snapshot = createDeferred();
+    const reading = vi.fn();
+    if (order === 'during the snapshot read') {
+      const read = facade.read.getMockImplementation()!;
+      facade.read.mockImplementationOnce(async (keys) => {
+        const state = await read(keys);
+        reading(keys);
+        await snapshot.promise;
+        return state;
+      });
+    }
     // Same-profile import changes the binding while preserving the committed journal snapshot.
-    if (order === 'before reply delivery')
-      mode = { ...admitted, binding: 'imported-binding' as JournalProfileBindingV1 };
+    const imported = { ...admitted, binding: 'imported-binding' as JournalProfileBindingV1 };
+    if (order === 'before reply delivery') mode = imported;
     release.resolve();
     await vi.advanceTimersByTimeAsync(0);
+    if (order === 'during the snapshot read') {
+      expect(reading).toHaveBeenCalledExactlyOnceWith([key]);
+      expect(editor.view().delivery).toEqual({ state: 'pending' });
+      mode = imported;
+      snapshot.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
 
-    if (order === 'before reply delivery') {
+    if (order !== 'after deletion opens') {
       expect((await facade.read([key])).entries[key]).toBe(value);
       expect(opened).not.toHaveBeenCalled();
       expect(disk().get(key)).toEqual(draft);
+      const delivery = editor.view().delivery;
       editor.close();
       expect(confirmations).toEqual([]);
+      expect(delivery).toEqual({ state: 'unknown' });
     } else {
       expect(editor.view().delivery).toEqual({ state: 'saved', savedAt });
       const removing = database.mutations.find(({ finished }) => !finished)!;

@@ -71,6 +71,14 @@ export function createJournalViewApi(
     ),
     getJournalCaptureState,
     getJournalSaveReceipt,
+    isJournalReceiptBindingCurrent(admitted) {
+      const capability = current();
+      return (
+        capability.state === 'ready' &&
+        capability.sync === 'ready' &&
+        capability.binding === admitted
+      );
+    },
   } satisfies JournalViewApiV1;
   return api;
 }

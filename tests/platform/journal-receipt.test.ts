@@ -10,16 +10,22 @@ import { createDeferred } from '../fakes/fake-facade';
 const binding = 'current-binding' as JournalProfileBindingV1;
 const ready = { version: 1, state: 'ready', binding, sync: 'ready' } as const;
 
-async function receiptFixture({ missingMethod = false } = {}) {
+async function receiptFixture({ missingMethod = false, missingBindingCheck = false } = {}) {
   const f = fixture();
   const getJournalSaveReceipt = vi.fn<JournalViewApiV1['getJournalSaveReceipt']>(
-    (_binding, address) => f.facade.readReceipt(address),
+    async (_binding, address) => (await f.facade.readReceipt(address)).reply,
   );
   let current = binding;
   const { createJournalHost } = await import('../../src/platform/journal-drafts');
   const host = createJournalHost({
     getJournalProfileCapability: () => Promise.resolve({ ...ready, binding: current }),
     ...(missingMethod ? {} : { getJournalSaveReceipt }),
+    ...(missingBindingCheck
+      ? {}
+      : {
+          isJournalReceiptBindingCurrent: (admitted: JournalProfileBindingV1) =>
+            admitted === current,
+        }),
   });
   const form = await f.open(undefined, { ...f.facade, readReceipt: host.facade.readReceipt });
   const key = keyOf(form);
@@ -28,7 +34,7 @@ async function receiptFixture({ missingMethod = false } = {}) {
   const draft = f.disk(key)!;
   const savedAt = at + 327;
   const address = f.acknowledge(0, savedAt);
-  const proof = await f.facade.readReceipt(address);
+  const { reply: proof } = await f.facade.readReceipt(address);
   expect(proof.receipt.state).toBe('saved');
   expect(draft).toMatchObject({
     fields: { text },
@@ -71,8 +77,12 @@ it.each([
   ['unknown', 'pending'],
   ['method error', 'unknown'],
   ['missing method', 'unknown'],
+  ['missing binding check', 'unknown'],
 ] as const)('does not confirm using a V1 reply with %s', async (scenario, status) => {
-  const f = await receiptFixture({ missingMethod: scenario === 'missing method' });
+  const f = await receiptFixture({
+    missingMethod: scenario === 'missing method',
+    missingBindingCheck: scenario === 'missing binding check',
+  });
   const before = f.database.mutations.length;
   switch (scenario) {
     case 'wrong hash':

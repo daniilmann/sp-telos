@@ -178,9 +178,12 @@ export function createJournalHost(api: ViewApi) {
     },
     async readReceipt(address) {
       const admitted = await currentBinding();
-      const receipt = await api.getJournalSaveReceipt?.(admitted, address);
-      if (!receipt) throw new Error(unavailable);
-      return receipt;
+      const reply = await api.getJournalSaveReceipt?.(admitted, address);
+      if (!reply) throw new Error(unavailable);
+      return {
+        reply,
+        isBindingCurrent: () => api.isJournalReceiptBindingCurrent?.(admitted) === true,
+      };
     },
   };
 

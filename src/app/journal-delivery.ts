@@ -8,6 +8,11 @@ import type { JournalApplyCommand, JournalApplyOutcome, JournalRejectCode } from
 import { journalLive, type JournalDraft, type journalPlan } from './journal-model';
 import { createSaveStatus, type SaveStatus } from './save-status';
 
+interface BoundJournalReceipt {
+  readonly reply: JournalReceiptV1;
+  readonly isBindingCurrent: () => boolean;
+}
+
 export interface JournalFacade {
   read(keys?: readonly string[]): Promise<ReadSnapshot>;
   readWipe(): Promise<string | undefined>;
@@ -17,7 +22,7 @@ export interface JournalFacade {
   };
   isApplying(requestId: string): boolean | Promise<boolean>;
   readCaptureState(address: JournalCaptureAddressV1): Promise<JournalCaptureStateV1>;
-  readReceipt(address: JournalCaptureAddressV1): Promise<JournalReceiptV1>;
+  readReceipt(address: JournalCaptureAddressV1): Promise<BoundJournalReceipt>;
 }
 
 export type JournalPlan = ReturnType<typeof journalPlan>;
@@ -65,9 +70,13 @@ export function watchJournalReceipt(
       return state;
     },
     async readSaveState() {
-      const reply = await facade.readReceipt(address);
+      const { reply, isBindingCurrent } = await facade.readReceipt(address);
       if (!matchesAddress(reply.address, address)) throw new Error('Unmatched journal receipt');
-      return { sync: reply.sync, keys: { [address.key]: reply.receipt } };
+      return {
+        sync: reply.sync,
+        keys: { [address.key]: reply.receipt },
+        canConfirm: isBindingCurrent,
+      };
     },
   });
   void status.track({ formId: address.key, generation: 0, planId: address.requestId }, plan.plan);
