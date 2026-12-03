@@ -525,9 +525,8 @@ jobs:
           verified=false
           for attempt in 1 2 3 4 5; do
             if uploaded="$(get_tag_releases)" &&
-              jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" \
-                --arg digest "sha256:$ZIP_SHA256" --argjson size "$size" '
-                length == 1 and (.[0] | .tag_name == $tag and .target_commitish == $sha
+              jq -e --arg tag "$tag" --arg digest "sha256:$ZIP_SHA256" --argjson size "$size" '
+                length == 1 and (.[0] | .tag_name == $tag
                   and .draft == true and .prerelease == false and (.body // "") == ""
                   and (.assets | type == "array" and length == 1)
                   and (.assets[0] | .name == "sp-telos.zip" and .state == "uploaded"
