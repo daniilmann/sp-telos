@@ -16,7 +16,6 @@ test.beforeAll(buildOverview);
 
 const reopen = 'Открыть снова';
 const saved = /^Сохранено в /u;
-const previewName = /восстанов|открыть снова|переоткры|состав задач/iu;
 
 function taskRow(overview: Locator, group: string, task: { title: string }) {
   return overview
@@ -38,38 +37,6 @@ async function startReopen(overview: Locator) {
     timeout: 1_500,
   });
   await action.click();
-}
-
-function previewPanel(page: Page) {
-  return page
-    .getByRole('dialog', { name: previewName })
-    .or(page.getByRole('region', { name: previewName }));
-}
-
-function confirmButton(panel: Locator) {
-  return panel.getByRole('button', { name: /открыть снова|восстановить|применить|подтвердить/iu });
-}
-
-async function expectVisibleMembers(
-  panel: Locator,
-  members: readonly { task: { title: string; id: string }; effect: RegExp }[],
-) {
-  await expect(panel).toBeVisible();
-  const rows = panel
-    .getByRole('listitem')
-    .or(panel.getByRole('row').filter({ has: panel.page().getByRole('cell') }));
-  await expect(rows).toHaveCount(members.length);
-  for (const [index, { task, effect }] of members.entries()) {
-    const row = rows.nth(index);
-    await expect(
-      row
-        .getByText(task.title, { exact: true })
-        .or(row.getByText(task.id, { exact: true }))
-        .first(),
-    ).toBeVisible();
-    await expect(row).toContainText(effect);
-  }
-  await expect(confirmButton(panel)).toHaveCount(1);
 }
 
 async function expectSubmits(
@@ -102,8 +69,6 @@ async function expectSubmits(
   return observed;
 }
 
-const restoredEffect = /восстанов|переоткры|открыть|верн[её]т|бэклог/iu;
-const keptEffect = /без измен|остав|сохран|уже актив/iu;
 const rootResult = {
   taskId: root.id,
   parentId: null,
@@ -174,117 +139,48 @@ test('one click reopens a closed archive row with the published preview and wait
   expect((await snapshot(page)).requests).toEqual([submitted]);
 });
 
-test('shows every archive tree participant before confirmation and reconciles the active result after reload', async ({
-  page,
-}) => {
-  let overview = await openArchive(page, true);
-  await expect(
-    taskRow(overview, 'Закрыты', child).getByText('Архив', { exact: true }),
-  ).toBeVisible();
-  for (const task of [kept, neighbor]) {
-    const card = taskRow(overview, 'Бэклог', task).getByRole('button', {
-      name: task.title,
-      exact: true,
-    });
-    await expect(card).toBeEnabled();
-  }
-  expect((await snapshot(page)).previews).toEqual([]);
+test('points an archive tree to History without restoring any participant', async ({ page }) => {
+  const overview = await openArchive(page, true);
+  const { entries, previews } = await snapshot(page);
+  expect(previews).toEqual([]);
   await startReopen(overview);
-  const panel = previewPanel(page);
-  const treeToken = 'restore.archive-root.lifecycle-S.lifecycle-K';
-  await expect
-    .poll(async () => (await snapshot(page)).previews)
-    .toEqual([
+
+  const parent = taskRow(overview, 'Закрыты', root);
+  await expect(parent.getByRole('status')).toHaveText(
+    'Восстановите дерево задач в Истории приложения.',
+  );
+  await expect(
+    overview.getByRole('region', { name: 'Состав задач для восстановления' }),
+  ).toHaveCount(0);
+  await expect(parent.getByRole('button', { name: 'Применить', exact: true })).toHaveCount(0);
+
+  for (const task of [root, child]) {
+    await expect(
+      taskRow(overview, 'Закрыты', task).getByText('Архив', { exact: true }),
+    ).toBeVisible();
+    await expect(taskRow(overview, 'Бэклог', task)).toHaveCount(0);
+  }
+  await expect(parent.getByText(returnFact.endDate, { exact: true })).toBeVisible();
+  for (const task of [neighbor, kept]) {
+    await taskRow(overview, 'Бэклог', task)
+      .getByRole('button', { name: task.title, exact: true })
+      .click();
+  }
+  expect(await page.evaluate(() => window.weeklyActionHost.opened)).toEqual([neighbor.id, kept.id]);
+  expect(await snapshot(page)).toMatchObject({
+    entries,
+    previews: [
       {
         rootId: root.id,
-        token: treeToken,
+        token: 'restore.archive-root.lifecycle-S.lifecycle-K',
         participantIds: [root.id, child.id, kept.id],
         participants: [rootResult, childResult, keptResult],
       },
-    ]);
-  await expectVisibleMembers(panel, [
-    { task: root, effect: restoredEffect },
-    { task: child, effect: restoredEffect },
-    { task: kept, effect: keptEffect },
-  ]);
-  expect((await snapshot(page)).requests).toEqual([]);
-  await confirmButton(panel).click();
-  const [submitted] = await expectSubmits(page, [rootToken], [treeToken]);
-
-  const expectActiveTree = async () => {
-    for (const task of [root, child, kept, neighbor]) {
-      await expect(taskRow(overview, 'Бэклог', task)).toBeVisible();
-    }
-    await expect(
-      taskRow(overview, 'Бэклог', root).getByText(returnFact.endDate, { exact: true }),
-    ).toBeVisible();
-  };
-  await expectActiveTree();
-  const beforeRefresh = (await snapshot(page)).reads.length;
-  await page.getByRole('button', { name: 'Обновить', exact: true }).first().click();
-  await expect.poll(async () => (await snapshot(page)).reads.length).toBeGreaterThan(beforeRefresh);
-  await expect
-    .poll(async () =>
-      (await snapshot(page)).reads.at(-1)?.map(({ taskId, source }) => ({ taskId, source })),
-    )
-    .toEqual([root, child, kept, neighbor].map(({ id: taskId }) => ({ taskId, source: 'active' })));
-
-  overview = await openArchive(page, true, await snapshot(page));
-  await expectActiveTree();
-  const returned = taskRow(overview, 'Бэклог', root);
-  await returned.getByRole('button', { name: 'Повторить', exact: true }).click();
-  await expect
-    .poll(async () => (await snapshot(page)).requests)
-    .toEqual([
-      submitted,
-      {
-        messageId: expect.stringMatching(/\S/u),
-        request: { mode: 'reconcile', intent: submitted!.request.intent },
-        storedIntent: submitted!.request.intent,
-        source: 'active',
-      },
-    ]);
-  expect((await snapshot(page)).operations).toHaveLength(1);
-  expect((await snapshot(page)).requests[1]?.messageId).not.toBe(submitted!.messageId);
-  await page.evaluate(() => {
-    window.weeklyArchive.offerReceipt();
-    window.weeklyArchive.releaseReceipt();
+    ],
+    requests: [],
+    operations: [],
   });
-  await expect(returned.getByText(saved)).toBeVisible();
-  await expect.poll(() => readReason(page, root.id)).toBeUndefined();
-
-  await taskRow(overview, 'Бэклог', neighbor)
-    .getByRole('button', { name: neighbor.title, exact: true })
-    .click();
-  await taskRow(overview, 'Бэклог', kept)
-    .getByRole('button', { name: kept.title, exact: true })
-    .click();
-  expect(await page.evaluate(() => window.weeklyActionHost.opened)).toEqual([neighbor.id, kept.id]);
-
-  await page.evaluate(() => {
-    window.weeklyArchive.rearchiveWithoutKeptChild();
-  });
-  await page.getByRole('button', { name: 'Обновить', exact: true }).first().click();
-  await startReopen(overview);
-  const nextToken = 'restore.new-archive-R.new-archive-S';
-  await expect
-    .poll(async () => (await snapshot(page)).previews.at(-1))
-    .toEqual({
-      rootId: root.id,
-      token: nextToken,
-      participantIds: [root.id, child.id],
-      participants: [rootResult, { ...childResult, old: 'keep' }],
-    });
-  await expectVisibleMembers(panel, [
-    { task: root, effect: restoredEffect },
-    { task: child, effect: restoredEffect },
-  ]);
-  expect((await snapshot(page)).operations).toHaveLength(1);
-  expect((await snapshot(page)).requests).toHaveLength(2);
-  await confirmButton(panel).click();
-  const [, next] = await expectSubmits(page, [rootToken, 'new-archive-R'], [treeToken, nextToken]);
-  expect(next!.request.intent.requestId).not.toBe(submitted!.request.intent.requestId);
-  await expectActiveTree();
+  for (const { id } of [root, child, kept]) expect(await readReason(page, id)).toBeUndefined();
 });
 
 test('the same archive row remains readable in the legacy .6 overview without a reopen action', async ({

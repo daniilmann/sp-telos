@@ -17,9 +17,7 @@ test.use({ timezoneId: process.env.TZ ?? zone });
 test.beforeAll(buildOverview);
 
 const reopen = 'Открыть снова';
-const archiveChanged = 'Данные восстановления изменились. Проверьте текущий состав задач.';
 const renamed = 'Сверить накладную по новой поставке';
-const rejected = 'Запрос отклонён. Проверьте текущий недельный обзор.';
 
 function row(overview: Locator, group: string, title: string) {
   return overview
@@ -30,16 +28,6 @@ function row(overview: Locator, group: string, title: string) {
 
 function snapshot(page: Page) {
   return page.evaluate(() => window.weeklyArchive.snapshot());
-}
-
-async function startTree(overview: Locator) {
-  const parent = row(overview, 'Закрыты', root.title);
-  await parent.getByRole('button', { name: reopen, exact: true }).click();
-  const panel = parent.getByRole('region', { name: 'Состав задач для восстановления' });
-  for (const { title } of [root, child, kept]) {
-    await expect(panel.getByText(title, { exact: true })).toBeVisible();
-  }
-  return { parent, panel, apply: panel.getByRole('button', { name: 'Применить', exact: true }) };
 }
 
 async function openNeighbor(page: Page, overview: Locator) {
@@ -153,98 +141,44 @@ test('one click still reopens a cancelled archive row', async ({ page }) => {
   expect(await page.evaluate(() => window.weeklyActionHost.opened)).toEqual([root.id]);
 });
 
-test('first confirmation after a rename shows the fresh child label before sending', async ({
+test('checks the tree again after the archive copies agree and directs restoration to History', async ({
   page,
 }) => {
   const overview = await openArchive(page, true);
-  const { parent, panel, apply } = await startTree(overview);
-  const {
-    previews: [shown],
-  } = await snapshot(page);
+  const parent = row(overview, 'Закрыты', root.title);
+  const action = parent.getByRole('button', { name: reopen, exact: true });
   await page.evaluate((title) => {
-    window.weeklyArchive.renameArchiveChild(title, 'both');
+    window.weeklyArchive.renameArchiveChild(title, 'young');
   }, renamed);
 
-  await apply.click();
-  await expect(parent.getByText(archiveChanged, { exact: true })).toBeVisible();
-  const refreshed = await snapshot(page);
-  expect(refreshed.previews.at(-1)?.participantIds).toEqual([root.id, child.id, kept.id]);
-  expect(refreshed.previews.at(-1)?.token).not.toBe(shown!.token);
-  expect(refreshed.requests).toEqual([]);
-  expect(refreshed.operations).toEqual([]);
+  await action.click();
+  await expect(parent.getByRole('status')).toHaveText(
+    'Актуальные данные восстановления недоступны.',
+  );
+  expect(await snapshot(page)).toMatchObject({ previews: [], requests: [], operations: [] });
   await openNeighbor(page, overview);
-  await expect(panel.getByText(renamed, { exact: true })).toBeVisible({ timeout: 1_500 });
-  await expect(panel.getByText(child.title, { exact: true })).toHaveCount(0);
 
-  await apply.click();
-  const intent = await expectRecentSubmit(page, 1);
-  expect(intent).toMatchObject({ restoreToken: refreshed.previews.at(-1)!.token });
-  await expect(
-    row(overview, 'Бэклог', root.title).getByRole('button', { name: root.title, exact: true }),
-  ).toBeVisible();
-  expect((await snapshot(page)).requests).toHaveLength(1);
-});
-
-for (const error of ['ambiguousRestore', 'staleTask'] as const) {
-  test(`a fresh explicit confirmation replaces the ${error} archive request`, async ({ page }) => {
-    const overview = await openArchive(page, true);
-    const { parent, panel, apply } = await startTree(overview);
-    await page.evaluate(() => {
-      window.weeklyArchive.holdNextSubmit();
-    });
-    await apply.click();
-    const previous = await expectRecentSubmit(page, 1);
-    const changedEntries = await page.evaluate(
-      ({ title, copies }) => {
-        window.weeklyArchive.renameArchiveChild(title, copies);
-        const { entries } = window.weeklyArchive.snapshot();
-        window.weeklyArchive.releaseSubmit();
-        return entries;
+  const entries = await page.evaluate((title) => {
+    window.weeklyArchive.renameArchiveChild(title, 'both');
+    return window.weeklyArchive.snapshot().entries;
+  }, renamed);
+  await page.getByRole('button', { name: 'Обновить', exact: true }).click();
+  await expect(row(overview, 'Закрыты', renamed).getByText('Архив', { exact: true })).toBeVisible();
+  await action.click();
+  await expect(parent.getByRole('status')).toHaveText(
+    'Восстановите дерево задач в Истории приложения.',
+  );
+  expect(await snapshot(page)).toMatchObject({
+    entries,
+    previews: [
+      {
+        rootId: root.id,
+        token: 'restore.archive-root.lifecycle-S-edited-edited.lifecycle-K',
+        participantIds: [root.id, child.id, kept.id],
       },
-      { title: renamed, copies: error === 'ambiguousRestore' ? 'young' : 'both' } as const,
-    );
-
-    await expect.poll(async () => (await snapshot(page)).rejections).toEqual([error]);
-    expect(await snapshot(page)).toMatchObject({ entries: changedEntries, operations: [] });
-    expect(await readReason(page, root.id)).toMatchObject({ fields: { intent: previous } });
-    await openNeighbor(page, overview);
-    await expect.soft(parent.getByText(rejected, { exact: true })).toBeVisible({ timeout: 1_500 });
-
-    if (error === 'ambiguousRestore') {
-      await page.evaluate((title) => {
-        window.weeklyArchive.renameArchiveChild(title, 'both');
-      }, renamed);
-      await page.getByRole('button', { name: 'Обновить', exact: true }).click();
-      await expect(
-        row(overview, 'Закрыты', renamed).getByText(renamed, { exact: true }).first(),
-      ).toBeVisible();
-      expect
-        .soft((await snapshot(page)).requests.map(({ request }) => request.mode))
-        .toEqual(['submit']);
-      await expect(apply).toBeEnabled({ timeout: 1_500 });
-      if (!(await panel.getByText(renamed, { exact: true }).isVisible())) {
-        await apply.click();
-        await expect(panel.getByText(renamed, { exact: true })).toBeVisible();
-      }
-    } else {
-      await expect(parent.getByText(archiveChanged, { exact: true })).toBeVisible();
-    }
-    const refreshed = await snapshot(page);
-    const shown = refreshed.previews.at(-1)!;
-    expect(shown.participantIds).toEqual([root.id, child.id, kept.id]);
-    expect(previous).not.toMatchObject({ restoreToken: shown.token });
-    expect(refreshed.requests.map(({ request }) => request.mode)).toEqual(['submit']);
-    expect(await readReason(page, root.id)).toMatchObject({ fields: { intent: previous } });
-
-    await apply.click();
-    const current = await expectRecentSubmit(page, 2);
-    expect(current).toMatchObject({ restoreToken: shown.token });
-    expect(current.requestId).not.toBe(previous.requestId);
-    await expect(
-      row(overview, 'Бэклог', root.title).getByRole('button', { name: root.title, exact: true }),
-    ).toBeVisible();
-    const finished = await snapshot(page);
-    expect(finished.operations.map(({ intent }) => intent)).toEqual([current]);
-    expect(finished.requests.map(({ request }) => request.mode)).toEqual(['submit', 'submit']);
+    ],
+    requests: [],
+    operations: [],
   });
-}
+  expect(await readReason(page, root.id)).toBeUndefined();
+});

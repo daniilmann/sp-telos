@@ -1,8 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { WeeklyIntentRequest, WeeklyReturnFact } from '../../src/platform/weekly-task-api';
+import { readReason } from './weekly-reason-storage';
 import {
   currentWeek,
-  laterToken,
   openReturnReasonOverview,
   previousReturn,
   returned,
@@ -14,31 +14,23 @@ test.use({ timezoneId: process.env.TZ ?? zone });
 test.beforeAll(buildOverview);
 
 const draftText = 'Поставку перенесли на четверг';
-const revisedText = 'Поставку перенесли на пятницу';
 const savedStatus = /^Сохранено(?:\s|$)/u;
 
 const requests = (page: Page) => page.evaluate(() => window.returnReasonHost.requests);
 const receipts = (page: Page) => page.evaluate(() => window.returnReasonHost.accepted);
 const readSaveStates = (page: Page) => page.evaluate(() => window.returnReasonHost.saveReads);
-const reasonAction = (row: Locator) => row.getByRole('button', { name: /причин/iu });
 
 function reasonInput(overview: Locator) {
   const field = overview.getByRole('textbox', { name: /причин/iu });
   const form = field.locator('xpath=ancestor::form[1]');
   const submit = form.locator('button[type="submit"], button:not([type])');
-  return { field, form, submit };
+  return { field, submit };
 }
 
-async function openReason(row: Locator, overview: Locator) {
-  const action = reasonAction(row);
-  await expect(action, 'the published setReturnReason opens the input in one click').toBeEnabled({
-    timeout: 1_500,
-  });
-  await action.click();
-  const input = reasonInput(overview);
-  await expect(input.field).toBeVisible();
-  await expect(input.submit).toHaveCount(1);
-  return input;
+async function expectNoReturnEditor(row: Locator) {
+  await expect(row.getByRole('button', { name: /причин[ау] возврата/iu })).toHaveCount(0);
+  await expect(row.getByRole('textbox')).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Сохранить', exact: true })).toHaveCount(0);
 }
 
 async function expectReturn(row: Locator, fact: WeeklyReturnFact) {
@@ -102,156 +94,92 @@ async function deliverReturn(page: Page, fact: WeeklyReturnFact | null) {
 }
 
 for (const archived of [false, true]) {
-  test(`saves and edits the reason on a dated ${archived ? 'archived' : 'active'} return`, async ({
+  test(`shows the dated ${archived ? 'archived' : 'active'} return without a reason editor`, async ({
     page,
   }) => {
-    const { overview, row } = await openReturnReasonOverview(page, { archived });
-    await expectReturn(row, returned);
+    const lastReturn = archived ? { ...returned, reason: draftText } : returned;
+    const { row } = await openReturnReasonOverview(page, { archived, lastReturn });
+    await expectReturn(row, lastReturn);
     if (archived) await expect(row.getByText('Архив', { exact: true })).toBeVisible();
+    await expectNoReturnEditor(row);
+    expect(await requests(page)).toEqual([]);
+    expect(await readReason(page, taskId)).toBeUndefined();
+  });
+}
 
-    const { field, submit } = await openReason(row, overview);
-    await expect(field).toHaveValue('');
-    await field.fill('   ');
-    if (await submit.isEnabled()) await submit.click();
-    expect(await requests(page)).toEqual([]);
-    await field.fill(draftText);
-    expect(await requests(page)).toEqual([]);
-    await submit.click();
-    const first = await expectSubmit(
-      page,
-      {
+async function seedReturnDraft(page: Page) {
+  const draft = {
+    fields: {
+      input: {
+        id: 'existing-return-input',
+        revision: 'original',
         kind: 'setReturnReason',
-        expectedToken: startToken,
         assignmentId: returned.assignmentId,
+        endDate: returned.endDate,
+        expectedToken: startToken,
         reason: draftText,
       },
-      1,
-    );
-    await confirmLastOperation(page, row, first);
-    await expectReturn(row, { ...returned, reason: draftText });
-
-    const edit = await openReason(row, overview);
-    await expect(edit.field).toHaveValue(draftText);
-    await edit.field.fill(revisedText);
-    expect(await requests(page)).toHaveLength(1);
-    await edit.submit.click();
-    const second = await expectSubmit(
-      page,
-      {
-        kind: 'setReturnReason',
-        expectedToken: startToken,
-        assignmentId: returned.assignmentId,
-        reason: revisedText,
-      },
-      2,
-    );
-    await confirmLastOperation(page, row, second);
-    await expectReturn(row, { ...returned, reason: revisedText });
-    await expect(row.getByText(draftText, { exact: false })).toHaveCount(0);
-    expect(await requests(page)).toHaveLength(2);
-
-    if (archived) {
-      await expect(row.getByText('Архив', { exact: true })).toBeVisible();
-    } else {
-      await row.getByRole('button', { name: 'В план на эту неделю', exact: true }).click();
-      const plan = await expectSubmit(
-        page,
-        { kind: 'plan', expectedToken: startToken, week: currentWeek },
-        3,
-      );
-      const planned = overview
-        .getByRole('region', { name: 'Запланированы', exact: true })
-        .getByRole('listitem')
-        .filter({ hasText: taskTitle });
-      await confirmLastOperation(page, planned, plan);
-      await expectReturn(planned, { ...returned, reason: revisedText });
-      expect(await requests(page)).toHaveLength(3);
-    }
-  });
+    },
+    at: 1,
+    baseVer: startToken,
+  };
+  await page.evaluate(
+    async ({ key, value }) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const open = indexedDB.open('sp-telos-drafts');
+        open.onsuccess = () => {
+          resolve(open.result);
+        };
+        open.onerror = () => {
+          reject(open.error ?? new Error('Cannot open the weekly draft database'));
+        };
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('drafts', 'readwrite');
+          tx.oncomplete = () => {
+            resolve();
+          };
+          tx.onabort = () => {
+            reject(tx.error ?? new Error('Cannot seed the return reason draft'));
+          };
+          tx.objectStore('drafts').put(value, key);
+        });
+      } finally {
+        db.close();
+      }
+    },
+    { key: `weekly:${taskId}`, value: draft },
+  );
+  return draft;
 }
 
 for (const replacement of [previousReturn, null]) {
-  test(`keeps the original input when the return ${replacement ? 'changes before submit' : 'disappears before submit'}`, async ({
+  test(`keeps the old reason draft readable when its return ${replacement ? 'is replaced' : 'disappears'}`, async ({
     page,
   }) => {
-    const { overview, row } = await openReturnReasonOverview(page);
-    await expectReturn(row, returned);
-    const { field, form, submit } = await openReason(row, overview);
-    await field.fill(draftText);
+    const previous = { ...returned, reason: 'Исходную поставку отложили' };
+    await openReturnReasonOverview(page, { lastReturn: previous });
+    const stored = await seedReturnDraft(page);
+    const { row } = await openReturnReasonOverview(page, { lastReturn: previous });
+    await expectReturn(row, previous);
+    const summary = row.getByText(`Черновик причины возврата за ${returned.endDate}`, {
+      exact: true,
+    });
+    await summary.click();
+    const draft = row.getByText(draftText, { exact: true });
+    await expect(draft).toBeVisible();
+    await expectNoReturnEditor(row);
+
     await deliverReturn(page, replacement);
     if (replacement) await expectReturn(row, replacement);
     await expect(row.locator(`time[datetime="${returned.endDate}"]`)).toHaveCount(0);
-    await expect(field).toHaveValue(draftText);
-    if ((await submit.isVisible()) && (await submit.isEnabled())) await submit.click();
+    await expect(draft).toBeVisible();
+    await expectNoReturnEditor(row);
     expect(await requests(page)).toEqual([]);
-    await expect(field).toHaveValue(draftText);
-
-    await form.getByRole('button', { name: /закрыть|отменить|отказаться/iu }).click();
-    await expect(field).toHaveCount(0);
-    if (replacement) {
-      const next = await openReason(row, overview);
-      await expect(next.field).toHaveValue('');
-      await next.field.fill(revisedText);
-      await next.submit.click();
-      const ref = await expectSubmit(
-        page,
-        {
-          kind: 'setReturnReason',
-          expectedToken: laterToken,
-          assignmentId: replacement.assignmentId,
-          reason: revisedText,
-        },
-        1,
-      );
-      await confirmLastOperation(page, row, ref);
-      await expectReturn(row, { ...replacement, reason: revisedText });
-    } else {
-      await expect(reasonAction(row)).toHaveCount(0);
-      expect(await requests(page)).toEqual([]);
-    }
+    expect(await readReason(page, taskId)).toEqual(stored);
   });
 }
-
-test('keeps X input when its own accepted result is superseded by a later return delivery', async ({
-  page,
-}) => {
-  const { overview, row } = await openReturnReasonOverview(page);
-  await expectReturn(row, returned);
-  const { field, submit } = await openReason(row, overview);
-  await field.fill(draftText);
-  await submit.click();
-  const ref = await expectSubmit(
-    page,
-    {
-      kind: 'setReturnReason',
-      expectedToken: startToken,
-      assignmentId: returned.assignmentId,
-      reason: draftText,
-    },
-    1,
-  );
-  await expect
-    .poll(() => readSaveStates(page))
-    .toContainEqual({
-      ref,
-      value: { state: 'pending', sync: 'ok' },
-    });
-
-  const actual = { ...previousReturn, reason: 'Исходную поставку отложили' };
-  await deliverReturn(page, actual);
-  await expectReturn(row, actual);
-  await expect
-    .poll(async () => (await readSaveStates(page)).at(-1))
-    .toEqual({
-      ref,
-      value: { state: 'superseded', sync: 'ok' },
-    });
-  await expect(row.getByRole('status').filter({ hasText: 'Изменение заменено' })).toBeVisible();
-  await expect(field).toHaveValue(draftText);
-  await expect(row.getByText(draftText, { exact: false })).toHaveCount(0);
-  await expect(row.getByRole('status').filter({ hasText: savedStatus })).toHaveCount(0);
-  expect(await requests(page)).toHaveLength(1);
-});
 
 test('read-only overview keeps the dated return without edit or save actions', async ({ page }) => {
   const { overview, row } = await openReturnReasonOverview(page, {
@@ -260,9 +188,7 @@ test('read-only overview keeps the dated return without edit or save actions', a
   });
   await expect(overview.getByText(/доступен только для чтения/iu)).toBeVisible();
   await expectReturn(row, { ...returned, reason: draftText });
-  await expect(reasonAction(row)).toHaveCount(0);
-  await expect(reasonInput(overview).field).toHaveCount(0);
-  await expect(row.getByRole('button', { name: /^Сохранить/u })).toHaveCount(0);
+  await expectNoReturnEditor(row);
   expect(await requests(page)).toEqual([]);
 });
 
@@ -274,7 +200,7 @@ test('writable overview without setReturnReason keeps the dated return read-only
   await expect(
     row.getByRole('button', { name: 'В план на эту неделю', exact: true }),
   ).toBeEnabled();
-  await expect(reasonAction(row)).toHaveCount(0);
+  await expectNoReturnEditor(row);
   expect(await requests(page)).toEqual([]);
 });
 
