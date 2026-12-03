@@ -17,10 +17,6 @@ export function bindWeeklyCommands(
       const target = currentTarget(taskId, token);
       if (target) void draft.select(target, kind, target.draft);
     },
-    async selectReturnReason(taskId, assignmentId, token) {
-      const target = currentTarget(taskId, token);
-      return target ? draft.selectReturnReason(target, assignmentId) : false;
-    },
     edit(taskId, input, reason, stored) {
       if (!isEditorOpen()) void draft.editReason(taskId, input, reason, stored);
     },

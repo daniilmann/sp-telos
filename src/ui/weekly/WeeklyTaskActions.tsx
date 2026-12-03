@@ -17,7 +17,7 @@ import {
 import type { WeeklyTaskOverviewView } from '../../app/weekly-task-overview';
 import { WeeklyArchiveRestore, type WeeklyArchiveRestoreCommands } from './WeeklyArchiveRestore';
 
-import { ReasonForm, ReturnReason } from './WeeklyReasonForm';
+import { ReasonForm, ReturnDetails } from './WeeklyReasonForm';
 
 type Row = WeeklyTaskOverviewView['groups']['backlog'][number];
 type Action = WeeklyDirectAction | WeeklyReasonAction;
@@ -27,7 +27,6 @@ export interface WeeklyCommands extends WeeklyArchiveRestoreCommands {
   readonly inputErrors: ReadonlySet<string>;
   readonly parkedReasons: ReadonlyMap<string, readonly ReturnReasonInput[]>;
   select(taskId: string, kind: Action, token: string): void;
-  selectReturnReason(taskId: string, assignmentId: string, token: string): Promise<boolean>;
   edit(taskId: string, input: WeeklyReasonInput, reason: string, draft?: Row['draft']): void;
   apply(taskId: string, input: WeeklyReasonInput, token: string, draft?: Row['draft']): void;
   setPriority(taskId: string, priority: WeeklyPriority, token: string, priorityToken: string): void;
@@ -61,6 +60,10 @@ function weeklyStatusMessage(status: WeeklyDraftStatus): string | undefined {
       return saveMessage(status);
     case 'settled':
       return;
+    case 'unknown':
+      return status.checking
+        ? 'Проверяем подтверждение…'
+        : 'Подтверждение недоступно. Обновите недельный обзор.';
     default:
       return saveMessage({ state: status.state });
   }
@@ -78,6 +81,12 @@ function offersReasonApplication(
       (status?.state === 'retry' ||
         (status?.state === 'unknown' && !status.checking && !status.draftError)))
   );
+}
+
+function offersConfirmationRetry(status: WeeklyDraftStatus | undefined, hasIntent: boolean) {
+  if (status?.removalFailed) return status.removalRetryAvailable;
+  if (!status) return hasIntent;
+  return status.state === 'retry' || (status.state === 'unknown' && !status.checking);
 }
 
 function PriorityField({
@@ -102,6 +111,10 @@ function PriorityField({
   const { lifecycleToken, priorityToken } = actionRow;
   const id = `weekly-priority-${row.id}`;
   const intent = row.draft?.fields.intent;
+  const pendingPriority =
+    state === 'unknown' && isManualIntent(intent, row.id) && intent.kind === 'setPriority'
+      ? intent.priority
+      : undefined;
   const canReapply =
     (state === 'unknown' || state === 'rejected' || state === 'superseded') &&
     isManualIntent(intent, row.id) &&
@@ -130,6 +143,9 @@ function PriorityField({
         <option value="3">3</option>
       </select>
       {loading && <p role="status">Загрузка черновика приоритета…</p>}
+      {pendingPriority !== undefined && (
+        <p>Локальный выбор: {pendingPriority ?? 'Без приоритета'}</p>
+      )}
       {canReapply && !disabled && !loading && (
         <button
           type="button"
@@ -152,48 +168,33 @@ export function WeeklyTaskActions({
   weeklyCommands,
   actionsAvailable,
   draftsPending,
-  returnReasonLoading,
   priorityLoading,
 }: WeeklyActions & {
   readonly row: Row;
   readonly actionsAvailable?: boolean;
   readonly draftsPending?: boolean;
-  readonly returnReasonLoading?: boolean;
   readonly priorityLoading: boolean;
 }) {
   const { status } = weeklyStatuses.get(row.id) ?? {};
-  const state = status?.state;
   const actionRow = actionsAvailable && !row.stale ? row.actionRow : undefined;
   const hasIntent = row.draft?.fields.intent !== undefined;
+  const visibleStatus =
+    status ?? (hasIntent ? { taskId: row.id, state: 'unknown' as const } : undefined);
   const mayStart = offersWeeklyAction(status, hasIntent);
-  const retry =
-    retryWeekly &&
-    (status?.removalFailed
-      ? status.removalRetryAvailable
-      : state === 'retry' ||
-        (status?.state === 'unknown' && !status.checking) ||
-        (!state && hasIntent));
   const plan = planWeekly && !row.stale && canAct(row.actionRow, 'plan') && mayStart;
   const input = weeklyCommands?.inputs.has(row.id)
     ? weeklyCommands.inputs.get(row.id)
     : weeklyReasonFromDraft(row.draft);
   return (
     <>
-      <ReturnReason
-        row={row}
-        actionRow={actionRow}
-        commands={weeklyCommands}
-        input={input}
-        mayStart={mayStart}
-        loading={returnReasonLoading}
-      />
+      <ReturnDetails row={row} commands={weeklyCommands} input={input} />
       <PriorityField
         row={row}
         actionRow={actionRow}
         commands={weeklyCommands}
         disabled={!mayStart}
         loading={priorityLoading}
-        state={state}
+        state={visibleStatus?.state}
       />
       {plan && (
         <button
@@ -238,7 +239,7 @@ export function WeeklyTaskActions({
           }
         />
       )}
-      {retry && (
+      {retryWeekly && offersConfirmationRetry(status, hasIntent) && (
         <button
           type="button"
           onClick={() => {
@@ -248,7 +249,7 @@ export function WeeklyTaskActions({
           Повторить
         </button>
       )}
-      <AttemptStatus status={status} actionRow={actionRow} row={row} />
+      <AttemptStatus status={visibleStatus} actionRow={actionRow} row={row} />
     </>
   );
 }

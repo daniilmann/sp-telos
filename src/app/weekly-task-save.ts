@@ -230,8 +230,12 @@ export function createWeeklyTaskSave({
     while (isCurrent()) {
       const result = await withCandidate(async () => {
         if (!isCurrent()) return;
-        const reply = await readSaveState(ref);
+        const reply = await readSaveState(ref).catch(() => undefined);
         if (!isCurrent()) return;
+        if (!reply) {
+          status({ state: 'unknown' });
+          return;
+        }
         if (reply.state !== 'saved') return { reply };
         if (
           reply.resultId !== ref.resultId ||
@@ -254,11 +258,11 @@ export function createWeeklyTaskSave({
         return;
       }
       const { reply } = result;
-      if (reply.state === 'unknown') {
-        status(retryOnly);
+      if (reply.state === 'unknown' || reply.sync !== 'ok' || now() - started >= 20_000) {
+        status({ state: 'unknown' });
         return;
       }
-      if (reply.state === 'failed' || reply.sync !== 'ok' || now() - started >= 20_000) {
+      if (reply.state === 'failed') {
         status({ state: 'retry' });
         return;
       }

@@ -43,7 +43,7 @@ export async function reconcileDraftIntent(
   } catch (error) {
     if (intent.kind === 'setPriority' && error instanceof Error && error.message === 'staleTask')
       return { state: 'rejected' } as const;
-    throw error;
+    return { state: 'unknown' } as const;
   }
 }
 

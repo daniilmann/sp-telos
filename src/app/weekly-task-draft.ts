@@ -72,7 +72,7 @@ interface DraftIntent {
   readonly intent: WeeklyManualIntent;
   readonly draft: Draft;
   editedDraft?: Draft;
-  phase: 'waiting' | 'changed' | 'sent' | 'cold' | 'coldUnknown' | 'rejected' | 'settled';
+  phase: 'waiting' | 'changed' | 'sent' | 'cold' | 'unconfirmed' | 'rejected' | 'settled';
   ref?: AcceptedRef['ref'];
 }
 
@@ -83,7 +83,7 @@ function canReplace(request: DraftIntent, action: NewCommand): boolean {
   const { target, command, input } = action;
   return (
     phase === 'changed' ||
-    phase === 'coldUnknown' ||
+    phase === 'unconfirmed' ||
     phase === 'rejected' ||
     phase === 'settled' ||
     (phase === 'sent' &&
@@ -173,7 +173,6 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       }
 
       if (!request.ref) {
-        if (request.phase === 'coldUnknown') request.phase = 'cold';
         const reply = await reconcileDraftIntent(deps, request.intent);
         if (!isCurrent()) return;
         if (reply.state === 'rejected') {
@@ -182,9 +181,8 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
           return;
         }
         if (reply.state === 'unknown') {
-          const cold = request.phase === 'cold';
-          if (cold) request.phase = 'coldUnknown';
-          status(cold ? reply : retryOnly);
+          request.phase = 'unconfirmed';
+          status(reply);
           return;
         }
         request.phase = 'sent';
@@ -194,6 +192,10 @@ export function createWeeklyTaskDraft(deps: Dependencies) {
       onAccepted?.();
       await poll(request.ref, {
         ...attempt,
+        status(value) {
+          if (value.state === 'unknown' && !value.retryOnly) request.phase = 'unconfirmed';
+          status(value);
+        },
         draft: request.draft,
         keepSupersededDraft: request.intent.kind === 'setPriority',
         ...(request.intent.kind === 'setPriority' && {
