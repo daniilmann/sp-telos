@@ -1,13 +1,29 @@
+import type { JournalProfileBindingV1 } from '@super-productivity/plugin-api';
 import {
   EDIT_INTERVAL_MS,
   includesKrValueWrite,
   isKrValuePreconditions,
   krValueWrite,
 } from '../app/commands';
+import {
+  includesJournalWrite,
+  isJournalCaptureRejection,
+  type JournalApplyResponse,
+  type JournalCommand,
+  type JournalRejectCode,
+} from '../app/journal-apply';
 import { classifyPlan, type Plan, type PlanState } from '../core/plan';
-import { decodeRecord, isBaseKey, WIPE_KEY, type StoredRecord } from '../core/records';
+import {
+  decodeRecord,
+  isBaseKey,
+  isObject,
+  WIPE_KEY,
+  type DecodedRecord,
+  type JournalLink,
+  type StoredRecord,
+} from '../core/records';
 import { BASE_READ_METHODS, readBaseReferences, type BaseReferences } from './base-references';
-import { missingMethodsReason, missingReadMethods, readRecords } from './facade';
+import { missingMethodsReason, missingReadMethods, readJournalWipe, readRecords } from './facade';
 import type { HandoffOptions, PlanHandoff } from './facade';
 import { linkedRecordSource, matchesLinkedRecord } from './linked-record-keys';
 
@@ -62,7 +78,7 @@ function assignmentKeys(record?: StoredRecord): string[] {
   }
 }
 
-function storedRecord(state: PlanState, key: string): StoredRecord | undefined {
+function storedRecord(state: PlanState, key: string): DecodedRecord | undefined {
   const raw = state.entries[key];
   if (raw === undefined) return undefined;
   const decoded = decodeRecord(key, raw);
@@ -165,6 +181,7 @@ export async function apply(
   options?: HandoffOptions,
   editCooldowns?: Map<string, Promise<void>>,
 ): Promise<PlanHandoff> {
+  if (includesJournalWrite(plan)) throw new Error(rejectionMessages.invalid);
   // The interval can end while the asynchronous first check is still reading records.
   const cooldowns = options?.paceEditing
     ? plan.writes.map(({ key }) => editCooldowns?.get(key)).filter((wait) => wait !== undefined)
@@ -199,4 +216,107 @@ export async function apply(
       });
   }
   return { transferred, total, writes: plan.writes };
+}
+
+export async function validateJournalBinding(binding?: JournalProfileBindingV1): Promise<boolean> {
+  if (
+    typeof binding !== 'string' ||
+    binding.length === 0 ||
+    typeof PluginAPI.validateJournalProfileBinding !== 'function' ||
+    typeof PluginAPI.captureJournalWrite !== 'function'
+  )
+    return false;
+  try {
+    const admitted: unknown = await PluginAPI.validateJournalProfileBinding(binding);
+    return admitted === true;
+  } catch {
+    return false;
+  }
+}
+
+function journalLink(record?: DecodedRecord): JournalLink | undefined {
+  return record && 'kind' in record && record.kind === 'journal-entry' ? record.link : undefined;
+}
+
+async function canAssignJournalLink(link: JournalLink): Promise<boolean> {
+  if (isBaseKey(link, 'task'))
+    return (await readBaseReferences(['tasks'])).tasks?.[link] !== undefined;
+  try {
+    const raw = await PluginAPI.loadSyncedData(link);
+    if (raw === null) return false;
+    const goal = decodeRecord(link, raw);
+    return goal.ok && 'kind' in goal.value;
+  } catch {
+    return false;
+  }
+}
+
+async function journalPrecondition(
+  { plan, expectedWipe }: JournalCommand,
+  link: JournalLink | undefined,
+): Promise<JournalRejectCode | undefined> {
+  const [write] = plan.writes;
+  const state = await readRecords([write.key], { separateWipe: true });
+  let rejection: JournalRejectCode | undefined;
+  if (hostMethodsReason()) return 'plan-precondition';
+  if (state.readOnlyReason || !classifyPlan(state, plan).ok) {
+    rejection = 'plan-precondition';
+  } else if (
+    link !== undefined &&
+    link !== journalLink(storedRecord(state, write.key)) &&
+    !(await canAssignJournalLink(link))
+  ) {
+    rejection = 'reference-precondition';
+  }
+  return (await readJournalWipe()) === expectedWipe ? rejection : 'wipe-precondition';
+}
+
+export async function applyJournal(
+  command: JournalCommand,
+  binding: JournalProfileBindingV1 | undefined,
+  ingressAdmission: Promise<boolean>,
+  editCooldowns: Map<string, Promise<void>>,
+): Promise<JournalApplyResponse> {
+  const { plan, requestId, expectedWipe } = command;
+  const [write] = plan.writes;
+  const decoded = decodeRecord(write.key, write.value);
+  if (!decoded.ok) return { kind: 'rejected', code: 'plan-precondition' };
+
+  const cooldown = command.paceEditing && editCooldowns.get(write.key);
+  const link = journalLink(decoded.value);
+  const admitted = await ingressAdmission;
+  let rejection = await journalPrecondition(command, link);
+  if (!rejection && cooldown) {
+    await cooldown;
+    rejection = await journalPrecondition(command, link);
+  }
+  if (rejection) return { kind: 'rejected', code: rejection };
+
+  if (!admitted || binding === undefined || !(await validateJournalBinding(binding))) {
+    return { kind: 'rejected', code: 'profile-precondition' };
+  }
+  const host = PluginAPI;
+  if (typeof host.captureJournalWrite !== 'function')
+    return { kind: 'rejected', code: 'profile-precondition' };
+
+  // Replay is also resolved by the host. Matching bytes alone cannot establish ownership.
+  const capture = host.captureJournalWrite(binding, {
+    ...write,
+    requestId,
+    ver: decoded.value.ver,
+    expectedWipe,
+    forceSync: command.forceSync === true,
+  });
+  startEditCooldown(editCooldowns, write.key);
+  const outcome: unknown = await capture;
+  if (isObject(outcome) && Object.keys(outcome).length === 2) {
+    if (outcome.state === 'rejected' && isJournalCaptureRejection(outcome.code))
+      return { kind: 'rejected', code: outcome.code };
+    if (outcome.state === 'committed' && (outcome.transferred === 0 || outcome.transferred === 1))
+      return {
+        kind: 'handoff',
+        handoff: { transferred: outcome.transferred, total: 1, writes: plan.writes },
+      };
+  }
+  return { kind: 'unknown' };
 }

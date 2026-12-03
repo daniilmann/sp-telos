@@ -2,7 +2,7 @@ name: Plugin API branch gate
 
 on:
   push:
-    branches: [codex/annual-goals]
+    branches: [codex/manual-journal]
   workflow_dispatch:
 
 permissions:
@@ -13,15 +13,15 @@ defaults:
     shell: bash
 
 env:
-  FORK_SHA: 41202d578128a2117e245e108b940f6a31e9b6e2
+  FORK_SHA: 0763cda1de727c2f22040e4b74fe39024ce0c8fc
   PACKAGE_NAME: '@super-productivity/plugin-api'
-  PACKAGE_VERSION: 20.0.0-fork.6
+  PACKAGE_VERSION: 20.0.0-fork.7
   HUSKY: '0'
 
 jobs:
   package-types:
     name: Package pinned fork types
-    if: github.ref == 'refs/heads/codex/annual-goals'
+    if: &branch-ref github.ref == 'refs/heads/codex/manual-journal'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -100,11 +100,11 @@ jobs:
           tar -xOf "$archive" package/package.json |
             jq -e --arg name "$PACKAGE_NAME" --arg version "$PACKAGE_VERSION" \
               '.name == $name and .version == $version and .types == "dist/index.d.ts"'
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/packed-plugin-api.d.ts"
             test -s "$RUNNER_TEMP/packed-plugin-api.d.ts"
           done
-          grep -E '^[[:space:]]+getSyncedDataSaveState\(' "$RUNNER_TEMP/packed-plugin-api.d.ts"
+          tar -xOf "$archive" package/dist/types.d.ts | grep -E '^[[:space:]]+getSyncedDataSaveState\('
 
           digest="$(sha256sum "$archive" | cut -d' ' -f1)"
           sri="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
@@ -129,12 +129,61 @@ jobs:
             "$PACKAGE_SHA256" "$PACKAGE_SRI" "$RUNNER_TEMP/plugin-api-artifact/plugin-api.tgz" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
+  fork-web:
+    name: Build pinned fork web host
+    if: *branch-ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      fork-sha: ${{ steps.web.outputs.fork-sha }}
+      web-sha256: ${{ steps.web.outputs.web-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: daniilmann/super-productivity
+          ref: ${{ env.FORK_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Set up checksum-verified npm 11.18.0
+        run: *verified-npm
+      - name: Build and verify the fork web archive
+        id: web
+        run: |
+          set -euo pipefail
+          fork_head="$(git rev-parse HEAD)"
+          [[ "$fork_head" == "$FORK_SHA" ]] || { echo 'Unexpected fork HEAD.' >&2; exit 1; }
+          npm ci
+          node fork/apply-identity.mjs --tag "v$PACKAGE_VERSION"
+          GITHUB_SHA="$fork_head" npm run buildFrontend:prodWeb -- --stats-json
+          git diff --exit-code "$fork_head" -- package-lock.json
+          dir=dist/browser
+          test -s "$dir/index.html"
+          node fork/release-route.mjs check-web-specs "$dir" dist/browser-stats.json
+          cp LICENSE "$dir/LICENSE"
+          archive="$RUNNER_TEMP/superProductivityTelos-web.zip"
+          (cd "$dir" && zip -qr "$archive" .)
+          unzip -p "$archive" LICENSE | cmp - LICENSE
+          digest="$(sha256sum < "$archive")"
+          printf 'fork-sha=%s\nweb-sha256=%s\n' "$fork_head" "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: fork-web-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/superProductivityTelos-web.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   branch-gate:
     name: Branch Plugin API checks
-    needs: package-types
-    if: always() && github.ref == 'refs/heads/codex/annual-goals'
+    needs: [package-types, fork-web]
+    if: always() && github.ref == 'refs/heads/codex/manual-journal'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     env:
       PACKAGE_JOB_RESULT: ${{ needs.package-types.result }}
       ARTIFACT_ID: ${{ needs.package-types.outputs.artifact-id }}
@@ -144,6 +193,9 @@ jobs:
     steps:
       - name: Validate package job outputs before download
         id: validate
+        env:
+          WEB_JOB_RESULT: ${{ needs.fork-web.result }}
+          WEB_ARTIFACT_ID: ${{ needs.fork-web.outputs.artifact-id }}
         run: |
           set -euo pipefail
           fail() { printf '%s\n' "$1" >&2; exit 1; }
@@ -153,6 +205,9 @@ jobs:
           [[ "$PACKED_SHA" =~ ^[0-9a-f]{40}$ && "$PACKED_SHA" == "$FORK_SHA" ]] || fail 'Unexpected fork SHA.'
           [[ "$PACKAGE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing or malformed archive SHA-256.'
           [[ "$PACKAGE_SRI" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || fail 'Missing or malformed archive SRI.'
+          [[ "$WEB_JOB_RESULT" == success ]] || fail 'The fork web job did not succeed.'
+          [[ "$WEB_ARTIFACT_ID" =~ ^[1-9][0-9]{0,15}$ ]] || fail 'Expected one positive web artifact ID.'
+          (( WEB_ARTIFACT_ID <= 9007199254740991 )) || fail 'Web artifact ID exceeds the safe integer range.'
           wrong_id=1
           if [[ "$wrong_id" == "$ARTIFACT_ID" ]]; then
             wrong_id=2
@@ -222,11 +277,11 @@ jobs:
 
           verify_digest "$FORK_SHA" "$archive" || { echo 'The downloaded archive failed source or digest verification.' >&2; exit 1; }
           verify_identity "$archive"
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/verified-plugin-api.d.ts"
             test -s "$RUNNER_TEMP/verified-plugin-api.d.ts"
           done
-          grep -E '^[[:space:]]+getSyncedDataSaveState\(' "$RUNNER_TEMP/verified-plugin-api.d.ts"
+          tar -xOf "$archive" package/dist/types.d.ts | grep -E '^[[:space:]]+getSyncedDataSaveState\('
 
           wrong_sha=0000000000000000000000000000000000000000
           require_rejection 'a mismatched fork SHA' verify_digest "$wrong_sha" "$archive"
@@ -300,16 +355,38 @@ jobs:
           installed="$PWD/node_modules/$PACKAGE_NAME"
           jq -e --arg name "$PACKAGE_NAME" --arg version "$PACKAGE_VERSION" \
             '.name == $name and .version == $version' "$installed/package.json"
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/installed-plugin-api.d.ts"
             cmp "$RUNNER_TEMP/installed-plugin-api.d.ts" "$installed/$declaration"
           done
+          [[ "$(npm exec -- tsc --version)" == 'Version 6.0.3' ]]
+          probe_dir="$(mktemp -d "$PWD/src/plugin-api-contract.XXXXXX")"
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          cat > "$probe_dir/journal.ts" <<'TS'
+          /// <reference types="@super-productivity/plugin-api/global" />
+          import type {
+            JournalExecutorApiV1,
+            JournalMessageHandlerV1,
+            JournalViewApiV1,
+          } from '@super-productivity/plugin-api';
+
+          type Executor = Pick<JournalExecutorApiV1, 'validateJournalProfileBinding' | 'captureJournalWrite'>;
+          type View = Pick<JournalViewApiV1, 'getJournalProfileCapability' | 'getJournalCaptureState' |
+            'getJournalSaveReceipt' | 'openJournalDraftConnection' | 'reserveJournalDraftGrant' |
+            'consumeJournalDraftGrant' | 'releaseJournalDraftGrant' | 'reportJournalDraftGrant'>;
+          type Expected = Partial<Executor & View> & { onMessage?(handler: JournalMessageHandlerV1): void };
+          type Actual = Pick<typeof PluginAPI, keyof Expected>;
+          type Assert<T extends true> = T;
+          export type JournalContract = Assert<Actual extends Expected ? Expected extends Actual ? true : false : false>;
+          TS
           npm run typecheck
           trace="$RUNNER_TEMP/plugin-api-tsc-resolution.txt"
           npm exec -- tsc --noEmit --traceResolution --listFiles > "$trace" || { cat "$trace"; exit 1; }
           {
             grep -F "Type reference directive '@super-productivity/plugin-api/global' was successfully resolved to '$installed/global.d.ts'" "$trace" &&
             grep -Fx "$installed/dist/types.d.ts" "$trace" &&
+            grep -Fx "$installed/dist/journal-profile.d.ts" "$trace" &&
+            grep -Fx "$probe_dir/journal.ts" "$trace" &&
             grep -E '^[[:space:]]+getSyncedDataSaveState\(' "$installed/dist/types.d.ts"
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restore release dependency manifests
@@ -323,3 +400,57 @@ jobs:
       - run: npm run build
       - run: npm run pack
       - run: npm run check:sh
+      - name: Seal the plugin ZIP from this job
+        id: zip
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          digest="$(sha256sum < sp-telos.zip)"
+          printf 'sha256=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fork-web.outputs.artifact-id }}
+          path: ${{ runner.temp }}/stand-fork
+      - name: Verify the browser stand assets
+        env:
+          WEB_ARTIFACT_ID: ${{ needs.fork-web.outputs.artifact-id }}
+          WEB_FORK_SHA: ${{ needs.fork-web.outputs.fork-sha }}
+          WEB_SHA256: ${{ needs.fork-web.outputs.web-sha256 }}
+          ZIP_SHA256: ${{ steps.zip.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$WEB_FORK_SHA" == "$FORK_SHA" && "$WEB_FORK_SHA" == "$PACKED_SHA" ]] ||
+            { echo 'The web host and Plugin API package must come from the pinned fork SHA.' >&2; exit 1; }
+          [[ "$WEB_SHA256" =~ ^[0-9a-f]{64}$ && "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          web_zip="$RUNNER_TEMP/stand-fork/superProductivityTelos-web.zip"
+          plugin_zip="$PWD/sp-telos.zip"
+          printf '%s  %s\n' "$WEB_SHA256" "$web_zip" "$ZIP_SHA256" "$plugin_zip" | sha256sum --check -
+          unzip -q "$web_zip" -d "$RUNNER_TEMP/fork-web"
+          test -s "$RUNNER_TEMP/fork-web/index.html"
+          printf -- '\n- Run ID %s\n- Fork SHA %s\n- Web artifact ID %s\n- Web SHA-256 %s\n- Plugin SHA %s\n- ZIP SHA-256 %s\n' \
+            "$GITHUB_RUN_ID" "$WEB_FORK_SHA" "$WEB_ARTIFACT_ID" "$WEB_SHA256" "$GITHUB_SHA" "$ZIP_SHA256" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'SP_TELOS_E2E_WEB_DIR=%s\nSP_TELOS_E2E_PLUGIN_ZIP=%s\n' \
+            "$RUNNER_TEMP/fork-web" "$plugin_zip" >> "$GITHUB_ENV"
+      - run: npm exec -- playwright install --with-deps chromium
+      - name: Run the browser stand and require completed scenarios
+        run: |
+          set -euo pipefail
+          SP_TELOS_E2E_JWT_SECRET="$(openssl rand -hex 32)"
+          [[ "$SP_TELOS_E2E_JWT_SECRET" =~ ^[0-9a-f]{64}$ ]]
+          export SP_TELOS_E2E_JWT_SECRET
+          compose=(docker compose --env-file /dev/null -p sp-telos-e2e -f tests/e2e/compose.yml)
+          cleanup() {
+            local status=$?
+            "${compose[@]}" down --volumes --remove-orphans || exit 1
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          "${compose[@]}" up -d --wait
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/stand-report.json"
+          rm -f "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+          npm run test:e2e -- --reporter=list,json
+          jq -es -f scripts/validate-browser-report.jq "$PLAYWRIGHT_JSON_OUTPUT_FILE" > /dev/null ||
+            { echo 'Each required browser scenario must be reported exactly once and pass on its first attempt.' >&2; exit 1; }

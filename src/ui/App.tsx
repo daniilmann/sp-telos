@@ -9,6 +9,7 @@ import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
 import { WeeklyTaskOverview, type WeeklyActions } from './weekly/WeeklyTaskOverview';
+import type { ComponentChildren } from 'preact';
 import {
   QuarterReview,
   quarterReviewTitle,
@@ -22,7 +23,7 @@ interface AppProps extends WeeklyActions {
   readonly measurementView: ReturnType<KrValueEditor['view']>;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly wipeQuestion?: ComponentChildren;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly weekly: WeeklyTaskOverviewView | undefined;
@@ -38,6 +39,9 @@ interface AppProps extends WeeklyActions {
   readonly open: (key: string) => void;
   readonly create: (kind: GoalRecord['kind']) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly showJournal: () => void;
+  readonly showGoals: () => void;
+  readonly journal: ComponentChildren;
 }
 
 export function App({
@@ -47,7 +51,7 @@ export function App({
   measurementView,
   measurementDrafts,
   openMeasurement,
-  resolveWipe,
+  wipeQuestion,
   records,
   links,
   weekly,
@@ -67,7 +71,22 @@ export function App({
   open,
   create,
   back,
+  showJournal,
+  showGoals,
+  journal,
 }: Readonly<AppProps>) {
+  if (journal)
+    return (
+      <main class="page stack" lang="ru">
+        <nav aria-label="Разделы Telos">
+          <button type="button" class="btn-text" onClick={showGoals}>
+            Цели и результаты
+          </button>
+        </nav>
+        {wipeQuestion}
+        {journal}
+      </main>
+    );
   const kind = linkedKind(view.key);
   const restoreOptions = kind === 'initiative' ? links.projects : links.tasks;
   const draftActions = {
@@ -76,7 +95,6 @@ export function App({
     retryDraft: () => void editor.retryDraftRemoval(),
     resolveDraft: (choice: Parameters<GoalEditor['resolveDraft']>[0], target?: string) =>
       void editor.resolveDraft(choice, target),
-    resolveWipe,
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
@@ -119,12 +137,18 @@ export function App({
   const detail = review ? <QuarterReview {...review} /> : selectedForm;
   return (
     <main class="page stack" lang="ru">
+      <nav aria-label="Разделы Telos">
+        <button type="button" class="btn-text" onClick={showJournal}>
+          Дневник
+        </button>
+      </nav>
       <header class="page-header">
         <h1>Цели и результаты</h1>
         <button type="button" class="btn-text" onClick={refresh}>
           Обновить
         </button>
       </header>
+      {wipeQuestion}
       {!review && message && <p role="status">{message}</p>}
       {!review && readOnly && readOnly !== view.message && (
         <p class="callout callout--warning">{readOnly}</p>
@@ -256,13 +280,11 @@ const leaveLabels = {
 function DraftActions({
   view,
   retryDraft,
-  resolveWipe,
   resolveDraft,
   moveOptions,
   back,
 }: Readonly<Pick<FormProps, 'view' | 'back'>> & {
   readonly retryDraft: () => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly resolveDraft: (
     choice: Parameters<GoalEditor['resolveDraft']>[0],
     target?: string,
@@ -293,34 +315,6 @@ function DraftActions({
               {leaveLabels[choice]}
             </button>
           ))}
-        </div>
-      )}
-      {wipe && (
-        <div class="callout callout--warning">
-          <p>
-            Все данные удалены на другом устройстве. Черновиков на этом устройстве: {wipe.count}.
-          </p>
-          <div class="row">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('keep');
-              }}
-            >
-              Оставить
-            </button>
-            <button
-              type="button"
-              class="btn-danger"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('discard');
-              }}
-            >
-              Удалить черновики
-            </button>
-          </div>
         </div>
       )}
       {draftChoices && !wipe && (

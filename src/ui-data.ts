@@ -9,6 +9,9 @@ import { listKrValueDrafts } from './app/kr-values';
 import type { QuarterReadOutcome } from './app/quarter-review';
 import type { DraftStore } from './platform/draft-store';
 import { enumerationTimeout, type EditorFacade, type ReadSnapshot } from './platform/facade';
+import { readJournalWipe } from './platform/facade';
+import type { DraftWipe } from './app/draft-wipe';
+import type { BaseReferences } from './platform/base-references';
 import { send, type createIframeFacade } from './platform/iframe-messaging';
 
 type RefreshHook =
@@ -51,15 +54,14 @@ interface LoadContext {
   observeQuarterRead: (outcome: QuarterReadOutcome) => void;
   quarterOpen: () => boolean;
   routeBoundary: () => number;
-  selection: () => number;
   setReadListLinks: (read: Parameters<typeof createWeeklyTaskOverview>[0]['readLinks']) => void;
   overview: { refresh: () => Promise<void> };
-  openCard: (key: string, draftKey?: string) => Promise<void>;
 }
 
 export function createViewData({
   host,
   drafts,
+  wipe,
   active,
   setData,
   setLinks,
@@ -67,6 +69,7 @@ export function createViewData({
 }: {
   host: ReturnType<typeof createIframeFacade>;
   drafts: DraftStore;
+  wipe: DraftWipe;
   active: () => boolean;
   setData: (data: ViewData) => void;
   setLinks: (links: LinkedReferences) => void;
@@ -75,6 +78,23 @@ export function createViewData({
   let readNumber = 0;
   let displayed = 0;
   const stamps = new WeakMap<ReadSnapshot, number>();
+  let wipeRead = 0;
+  let observedWipeRead = 0;
+  let observedWipe: string | undefined;
+  let referenceRead = 0;
+  async function observeWipe(stamp: number, version: string | undefined) {
+    if (active() && stamp >= observedWipeRead) {
+      observedWipeRead = stamp;
+      observedWipe = version;
+      await wipe.observe(version ?? '');
+    }
+  }
+  async function readWipe() {
+    const stamp = ++wipeRead;
+    const version = await readJournalWipe();
+    await observeWipe(stamp, version);
+    return version;
+  }
   const facade: EditorFacade = {
     ...host,
     apply: (plan, onIncomplete) =>
@@ -87,6 +107,7 @@ export function createViewData({
     observeRaw?: (outcome: QuarterReadOutcome) => void,
   ): Promise<ReadSnapshot> {
     const stamp = ++readNumber;
+    const wipeStamp = ++wipeRead;
     const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
     const compatibility = send({ cmd: 'compatibility' }).then(
       (reason) => {
@@ -113,6 +134,7 @@ export function createViewData({
       reason;
     const snapshot = readOnlyReason ? { ...result, readOnlyReason } : result;
     stamps.set(snapshot, stamp);
+    await observeWipe(wipeStamp, recordAt(result, WIPE_KEY)?.ver);
     return snapshot;
   }
 
@@ -157,12 +179,9 @@ export function createViewData({
       observeQuarterRead,
       quarterOpen,
       routeBoundary,
-      selection,
       setReadListLinks,
       overview,
-      openCard,
     } = context;
-    const requested = selection();
     const fromQuarter = quarterOpen();
     const boundary = routeBoundary();
     const sameRoute = () => routeBoundary() === boundary;
@@ -175,7 +194,18 @@ export function createViewData({
       const pending = readWithCompatibility(keys, observeQuarterRead);
       let references: ReturnType<typeof host.readBaseReferences> | undefined;
       const readReferences = () => (references ??= host.readBaseReferences());
-      setReadListLinks(async () => ({ state: await pending, references: await readReferences() }));
+      let firstRead = true;
+      setReadListLinks(async () => {
+        if (firstRead) {
+          firstRead = false;
+          return { state: await pending, references: await readReferences() };
+        }
+        const [state, freshReferences] = await Promise.all([
+          readWithCompatibility(),
+          host.readBaseReferences(),
+        ]);
+        return { state, references: freshReferences };
+      });
       if (!fromQuarter) void overview.refresh();
       const result = await pending;
       const [listed] = await Promise.all([
@@ -184,26 +214,33 @@ export function createViewData({
         updateMeasurements(result),
       ]);
       if (initial && listed && result.readOnlyReason === enumerationTimeout) void load(context);
-      const wipe = recordAt(result, WIPE_KEY)?.ver;
-      const first = listed?.keys.find((key) => !key.startsWith('weekly:'));
-      if (initial && listed && first && wipe) {
-        const handled = await drafts.readWipeVersion().catch(() => undefined);
-        if (active() && selection() === requested && !editor.view().key && wipe !== handled) {
-          const measurement = listed.measurementDrafts.find(({ key }) => key === first);
-          await openCard(measurement?.krKey ?? first, measurement?.key);
-        }
-      }
     } catch {
       if (active() && !fromQuarter && sameRoute()) setMessage('Не удалось прочитать данные.');
     }
   }
 
+  function refreshJournal(
+    journal: { refresh: () => Promise<void> },
+    setReferences: (references: BaseReferences) => void,
+  ) {
+    const requested = ++referenceRead;
+    void journal.refresh();
+    return host.readBaseReferences(['tasks']).then((references) => {
+      if (active() && requested === referenceRead) setReferences(references);
+    });
+  }
+
   return {
     facade,
-    load,
     publish,
+    load,
+    readWipe,
+    refreshJournal,
     get readNumber() {
       return readNumber;
+    },
+    get observedWipe() {
+      return observedWipe;
     },
   };
 }

@@ -19,6 +19,7 @@ import {
   decodeRecord,
   isObject,
   isUuid,
+  JOURNAL_ENTRY_PREFIX,
   KR_VALUE_PREFIX,
   MODEL_VERSION,
   splitRecord,
@@ -27,6 +28,7 @@ import {
   type StoredRecord,
 } from '../core/records';
 import type { Draft, DraftStore } from '../platform/draft-store';
+import { includesJournalWrite, isJournalCommand, type JournalCommand } from './journal-apply';
 import type { SaveStatus } from './save-status';
 import { sourceField, stringField } from './linked-editor-intent';
 
@@ -56,13 +58,8 @@ export function includesKrValueWrite(plan: Plan): boolean {
 
 export function krValueWrite(plan: Plan) {
   const [write] = plan.writes;
-  if (
-    plan.v !== MODEL_VERSION ||
-    plan.origin !== 'manual' ||
-    plan.writes.length !== 1 ||
-    write?.base !== 'absent'
-  )
-    return undefined;
+  if (plan.v !== MODEL_VERSION || plan.origin !== 'manual') return undefined;
+  if (plan.writes.length !== 1 || write?.base !== 'absent') return undefined;
 
   const decoded = decodeRecord(write.key, write.value);
   if (!decoded.ok || !('kind' in decoded.value) || decoded.value.kind !== 'kr-value')
@@ -80,8 +77,9 @@ export function isKrValuePreconditions(value: unknown): value is KrValuePrecondi
   );
 }
 
-export function isCommand(message: unknown): message is Command {
+export function isCommand(message: unknown): message is Command | JournalCommand {
   if (!isObject(message) || message.cmd !== 'apply' || !isPlan(message.plan)) return false;
+  if (includesJournalWrite(message.plan)) return isJournalCommand(message);
   const keys = Object.keys(message);
   if (!keys.includes('cmd') || !keys.includes('plan')) return false;
   const allowed = ['cmd', 'plan', 'requestId', 'forceSync', 'paceEditing'];
@@ -147,11 +145,12 @@ export function editorRecordAt<Kind extends 'initiative' | 'task-meta'>(
   kind: Kind,
 ): Extract<StoredRecord, { kind: Kind }> | undefined;
 export function editorRecordAt(state: PlanState, key: string, kind?: 'initiative' | 'task-meta') {
-  if (key.startsWith(KR_VALUE_PREFIX)) return undefined;
+  if (key.startsWith(KR_VALUE_PREFIX) || key.startsWith(JOURNAL_ENTRY_PREFIX)) return undefined;
   const decoded = decodeRecord(key, state.entries[key] ?? '');
   if (!decoded.ok) return undefined;
   const record = decoded.value;
-  if ('kind' in record && record.kind === 'kr-value') return undefined;
+  if ('kind' in record && (record.kind === 'kr-value' || record.kind === 'journal-entry'))
+    return undefined;
   return kind === undefined || ('kind' in record && record.kind === kind) ? record : undefined;
 }
 
@@ -330,6 +329,7 @@ export interface EditorView {
   readonly key: string;
   readonly baseVer: string;
   readonly intent: GoalIntent;
+  readonly draftStamp?: Pick<Draft, 'at' | 'intentId'> | undefined;
   readonly record?: EditorRecord | undefined;
   readonly source?: string | undefined;
   readonly readOnlyReason?: string | undefined;
@@ -402,6 +402,7 @@ export function afterDraftDiscard(record?: EditorRecord, source?: string): Parti
   return {
     record,
     intent: editorIntent(record, source),
+    draftStamp: undefined,
     baseVer: record?.ver ?? absent,
     draftChoices: undefined,
     awaitingRetry: false,

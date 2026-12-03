@@ -176,9 +176,9 @@ export function createFakeHost(initial: PlanState = EMPTY_STATE) {
 
   let ready: Ready | undefined;
   let handler: OnMessage | undefined;
-  const deliver = vi.fn((message: unknown) => {
+  const deliver = vi.fn((message: unknown, ...context: [Parameters<OnMessage>[1]?]) => {
     if (!handler) return Promise.reject(new Error('No plugin message handler registered.'));
-    return Promise.resolve(handler(message));
+    return Promise.resolve(handler(message, ...context));
   });
 
   const api = {
@@ -243,6 +243,46 @@ export function createFakeHost(initial: PlanState = EMPTY_STATE) {
 }
 
 export type FakeHost = ReturnType<typeof createFakeHost>;
+
+export function replyToPluginMessage(
+  host: FakeHost,
+  { messageId, message }: { messageId: string; message: unknown },
+  ...context: [Parameters<OnMessage>[1]?]
+) {
+  return host.deliver(message, ...context).then(
+    (result) => ({ type: 'PLUGIN_MESSAGE_RESPONSE', messageId, result }) as const,
+    (error: unknown) =>
+      ({
+        type: 'PLUGIN_MESSAGE_ERROR',
+        messageId,
+        error: error instanceof Error ? error.message : String(error),
+      }) as const,
+  );
+}
+
+/** Relay a view's messages with its host-issued context kept outside the wire body. */
+export function stubContextualMessageBridge(
+  host: FakeHost,
+  context: NonNullable<Parameters<OnMessage>[1]>,
+) {
+  type Wire = { type: string; messageId: string; message: unknown };
+  type Reply = Awaited<ReturnType<typeof replyToPluginMessage>>;
+  let receive: (event: { source: object; data: Reply }) => void;
+  const reply = vi.fn((data: Reply) => {
+    receive({ source: parent, data });
+  });
+  const postMessage = vi.fn((wire: Wire) => {
+    if (wire.type === 'PLUGIN_MESSAGE') void replyToPluginMessage(host, wire, context).then(reply);
+  });
+  const parent = { postMessage };
+  vi.stubGlobal('window', {
+    parent,
+    addEventListener: (_type: string, callback: typeof receive) => {
+      receive = callback;
+    },
+  });
+  return { postMessage, reply };
+}
 
 export async function startLinkedHost(
   host: FakeHost,

@@ -166,6 +166,9 @@ it('offers a new plan from the open Backlog after saved and superseded outcomes'
     await f.publish();
     const initial = f.press(f.button(planLabel)!);
     await f.commit(0);
+    await vi.waitFor(() => {
+      expect(f.sendIntent).toHaveBeenCalledOnce();
+    });
     await f.publish({ ...row, state: 'planned', availableActions: [] });
     expect(f.view()?.groups.planned).toMatchObject([{ id: row.taskId }]);
     const outcomeStatus = {

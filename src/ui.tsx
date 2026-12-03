@@ -2,48 +2,33 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { goalRecords, recordAt } from './app/commands';
+import type { DraftWipeView } from './app/draft-wipe';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
 import { createKrValueEditor, type KrValueEditor } from './app/kr-values';
-import { createWeeklyTaskDraft } from './app/weekly-task-draft';
+import type { WeeklyTaskOverviewView } from './app/weekly-task-overview';
+import { createJournalEditor, type JournalViewState } from './app/journal-editor';
 import {
-  createWeeklyTaskOverview,
-  weeklyOverviewTarget,
-  type WeeklyTaskOverviewView,
-} from './app/weekly-task-overview';
-import { bindWeeklyArchiveRestore } from './app/weekly-task-restore';
-import {
-  projectQuarterSnapshot,
   settleQuarterRoute,
   type QuarterReadOutcome,
   type QuarterRoute,
 } from './app/quarter-review';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
-import { createDraftStore } from './platform/draft-store';
 import { newId, now } from './platform/facade';
 import { createIframeFacade } from './platform/iframe-messaging';
-import { createViewData, emptyLinks, isRefreshHook, refreshHooks, type ViewData } from './ui-data';
+import { createViewData, emptyLinks, type ViewData } from './ui-data';
 import { App } from './ui/App';
-import { bindWeeklyCommands, useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
-
-const boundaryRetryMs = 5_000;
-
-interface ViewActions {
-  readonly load: () => void;
-  readonly openQuarter: () => void;
-  readonly closeQuarter: () => void;
-  readonly clarifyQuarter: (key: string) => void;
-  readonly open: (key: string) => void;
-  readonly openTask: (taskId: string) => void;
-  readonly openSource: (source: string) => void;
-  readonly discard: (key: string) => void;
-  readonly openMeasurement: (key: string, krKey: string) => void;
-  readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
-  readonly planWeekly?: (taskId: string) => void;
-  readonly retryWeekly?: (taskId: string) => void;
-  readonly weeklyCommands?: ReturnType<typeof bindWeeklyCommands>;
-}
-
+import { useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
+import {
+  bindRefreshHooks,
+  createWeeklyUi,
+  quarterViewFor,
+  renderJournal,
+  renderWipe,
+  type ViewActions,
+} from './ui-weekly';
+import type { BaseReferences } from './platform/base-references';
+import { draftWipeFor } from './platform/draft-wipe';
+import { createJournalHost } from './platform/journal-drafts';
 function View() {
   const [data, setData] = useState<ViewData>();
   const [links, setLinks] = useState(emptyLinks);
@@ -58,31 +43,61 @@ function View() {
     measurementView: ReturnType<KrValueEditor['view']>;
   }>();
   const [actions, setActions] = useState<ViewActions>();
+  const [section, setSection] = useState<'goals' | 'journal'>('goals');
+  const [journalModel, setJournalModel] = useState<{
+    editor: ReturnType<typeof createJournalEditor>;
+    view: JournalViewState;
+  }>();
+  const [journalReferences, setJournalReferences] = useState<BaseReferences>({});
+  const [wipeState, setWipeState] = useState<{ view: DraftWipeView; keys: readonly string[] }>();
   const [quarter, setQuarter] = useState<QuarterRoute>({
     screen: 'list',
     selected: null,
   });
-
   useEffect(() => {
     let active = true;
+    const viewActive = () => active;
     let selection = 0;
+    let journalVisible = false;
+    let goToJournal = false;
+    let goToGoals = false;
     let rawCompleted = 0;
     let seenWipe: string | undefined;
     let quarterOpen = false;
     let routeBoundary = 0;
     let returnToQuarter = false;
-    const drafts = createDraftStore();
+    const journalHost = createJournalHost(PluginAPI);
+    const drafts = journalHost.knownDrafts;
+    const wipe = draftWipeFor(drafts, {
+      observedByView: true,
+      active: viewActive,
+      include: journalHost.includesWipeDraft,
+      protectedKey: (key) => journal.protectsDraft(key),
+      onChange() {
+        if (active) {
+          setWipeState({ view: wipe.view(), keys: wipe.keys() });
+          showJournalEditor();
+        }
+      },
+      onRemoved(key, draft) {
+        if (!active) return;
+        journal.forgetWipedDraft(key, draft);
+        editor.forgetWipedDraft(key);
+        const measurement = measurements.view();
+        if (measurement.draftKey === key) void measurements.open(measurement.key);
+      },
+    });
     const host = createIframeFacade({});
-    const dataSource = createViewData({
+    const viewData = createViewData({
       host,
       drafts,
-      active: () => active,
+      wipe,
+      active: viewActive,
       setData,
       setLinks,
       setMessage,
     });
-    const { facade, publish } = dataSource;
-
+    const { facade, publish, readWipe } = viewData;
     const editor = createGoalEditor({
       facade,
       drafts,
@@ -95,54 +110,34 @@ function View() {
       onChange: showEditors,
     });
     const measurements = createKrValueEditor({ facade, drafts, now, newId, onChange: showEditors });
-    let readListLinks: Parameters<typeof createWeeklyTaskOverview>[0]['readLinks'];
-    let boundary: number | undefined;
-    let boundaryTimer: ReturnType<typeof setTimeout> | undefined;
-    let latestWeekly: WeeklyTaskOverviewView | undefined;
     let editorOpen = false;
-
-    function currentPlan(taskId: string, shownToken?: string) {
-      if (!editorOpen) return weeklyOverviewTarget(latestWeekly, taskId, shownToken);
-    }
-
-    const overview = createWeeklyTaskOverview({
-      readOverview: host.readWeeklyOverview,
-      readLinks: () => readListLinks(),
+    const weeklyUi = createWeeklyUi({
+      host,
       drafts,
-      publish(view) {
-        latestWeekly = view;
-        setWeekly(view);
-        void weeklyDraft?.overviewChanged?.();
-        const endUtc = view.week?.endUtc;
-        if (endUtc === boundary && boundaryTimer !== undefined) return;
-        clearTimeout(boundaryTimer);
-        boundaryTimer = undefined;
-        boundary = endUtc;
-        if (endUtc === undefined) return;
-        const delay = endUtc - now();
-        boundaryTimer = setTimeout(refreshBoundary, delay > 0 ? delay : boundaryRetryMs);
+      events: weeklyEvents,
+      setWeekly,
+      refresh,
+      isBlocked: () => editorOpen || journalVisible,
+      isActive: viewActive,
+      selection: () => selection,
+      refreshVisible: () => {
+        refreshVisible();
       },
     });
-    const weeklyDraft =
-      host.weekly &&
-      createWeeklyTaskDraft({
-        ...host.weekly,
-        drafts,
-        currentPlan,
-        async readPriorityToken(taskId) {
-          const overview = await host.readWeeklyOverview();
-          if (overview.kind === 'weekly') {
-            return overview.active.tasks.find(({ id }) => id === taskId)?.actionRow?.priorityToken;
-          }
-        },
-        sendIntent: host.apply,
-        onAccepted: refresh,
-        onReturnReasonRejected: refresh,
-        onRemoval: refresh,
-        ...weeklyEvents,
-      });
+    const { overview, weeklyDraft } = weeklyUi;
+    const journal = createJournalEditor({
+      ...journalHost,
+      facade: { ...journalHost.facade, readWipe },
+      wipeBlocks: (expected) => expected !== viewData.observedWipe || wipe.view().phase !== 'idle',
+      now,
+      newId,
+      onChange: showJournalEditor,
+    });
     showEditors();
-
+    showJournalEditor();
+    function showJournalEditor() {
+      if (active) setJournalModel({ editor: journal, view: journal.view() });
+    }
     function showEditors() {
       if (!active) return;
       const view = editor.view();
@@ -153,7 +148,6 @@ function View() {
       editorOpen = Boolean(view.key);
       setModel({ editor, view, measurements, measurementView: measurements.view() });
     }
-
     function observeQuarterRead(outcome: QuarterReadOutcome) {
       if (!active || outcome.stamp <= routeBoundary || outcome.stamp <= rawCompleted) return;
       rawCompleted = outcome.stamp;
@@ -164,41 +158,82 @@ function View() {
       if (!quarterOpen && !replaced) return;
       setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
     }
-
     function load(initial = false) {
-      return dataSource.load(
+      return viewData.load(
         {
           editor,
           measurements,
           observeQuarterRead,
           quarterOpen: () => quarterOpen,
           routeBoundary: () => routeBoundary,
-          selection: () => selection,
           setReadListLinks: (read) => {
-            readListLinks = read;
+            weeklyUi.setReadListLinks(read);
           },
           overview,
-          openCard,
         },
         initial,
       );
     }
-
     function refresh() {
-      if (active) void load();
+      if (!active) return;
+      if (journalVisible) {
+        void viewData.refreshJournal(journal, setJournalReferences);
+      } else void load();
+    }
+    async function respondToWipe(action: () => Promise<void>) {
+      await readWipe();
+      if (!active) return;
+      await action();
+      if (!viewActive()) return;
+      if (journalVisible) void journal.refreshDrafts();
+      else refresh();
+    }
+    function enterJournal() {
+      goToJournal = false;
+      weeklyDraft?.suspend();
+      weeklyEvents.clearStatuses();
+      returnToQuarter = false;
+      journalVisible = true;
+      closeQuarter();
+      setSection('journal');
+      refresh();
+    }
+    function goalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToJournal = false;
+      measurements.pause();
+      const requested = ++selection;
+      void editor.leave(choice, measurements.view().draftKey).then((left) => {
+        if (!active || selection !== requested) return;
+        if (left) {
+          measurements.close();
+          if (returnToQuarter && !goToJournal) {
+            returnToQuarter = false;
+            openQuarter();
+            return;
+          }
+          returnToQuarter = false;
+        } else if (choice === 'stay') measurements.pause(false);
+        if (left && goToJournal) enterJournal();
+        else if (left || choice === 'stay') refresh();
+      });
+    }
+    function journalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToGoals = false;
+      void journal.leave(choice).then((left) => {
+        if (!active || !left || !goToGoals) return;
+        goToGoals = false;
+        journalVisible = false;
+        setSection('goals');
+        refresh();
+      });
     }
     function refreshVisible() {
       if (document.visibilityState === 'visible') refresh();
     }
-    function refreshBoundary() {
-      boundaryTimer = undefined;
-      refreshVisible();
-    }
-
     function openQuarter() {
       if (editor.view().key || quarterOpen) return;
       quarterOpen = true;
-      const stamp = (routeBoundary = dataSource.readNumber);
+      const stamp = (routeBoundary = viewData.readNumber);
       setQuarter((route) => {
         const key = route.screen === 'list' ? route.selected : null;
         return {
@@ -209,12 +244,11 @@ function View() {
       });
       refresh();
     }
-
     function closeQuarter() {
       if (!quarterOpen) return;
       quarterOpen = false;
-      if (boundary !== undefined && boundary <= now()) refresh();
-      routeBoundary = dataSource.readNumber;
+      if (weeklyUi.boundaryExpired()) refresh();
+      routeBoundary = viewData.readNumber;
       setQuarter((route) =>
         route.screen === 'quarter'
           ? {
@@ -224,7 +258,6 @@ function View() {
           : route,
       );
     }
-
     async function openCard(key: string, draftKey?: string, clarify = false) {
       returnToQuarter = clarify && quarterOpen;
       closeQuarter();
@@ -233,41 +266,13 @@ function View() {
       if (!active || requested !== selection || editor.view().key !== key) return;
       if (isRecordKeyOfKind(key, 'kr')) await measurements.open(key, draftKey);
     }
-    for (const hook of refreshHooks) {
-      if (!isRefreshHook(hook)) continue;
-      void Promise.resolve()
-        .then(PluginAPI.registerHook.bind(PluginAPI, hook, refresh))
-        .catch(() => {
-          if (active)
-            setHookFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
-        });
-    }
+    bindRefreshHooks(refresh, () => {
+      if (active)
+        setHookFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
+    });
     setActions({
       load: refresh,
-      ...(weeklyDraft && {
-        planWeekly(taskId: string) {
-          const current = currentPlan(taskId);
-          if (current) void weeklyDraft.plan(current.row, current.week);
-        },
-        retryWeekly(taskId: string) {
-          if (!editorOpen) void weeklyDraft.retry(taskId);
-        },
-        weeklyCommands: bindWeeklyCommands(
-          weeklyDraft,
-          currentPlan,
-          () => editorOpen,
-          bindWeeklyArchiveRestore(
-            weeklyDraft,
-            host.readWeeklyOverview,
-            () => host.readBaseReferences(['tasks']),
-            () => {
-              if (active && !editorOpen) return latestWeekly;
-            },
-            () => selection,
-            refresh,
-          ),
-        ),
-      }),
+      ...weeklyUi.actions,
       openQuarter,
       closeQuarter,
       clarifyQuarter(key) {
@@ -304,32 +309,24 @@ function View() {
           else if (active) setMessage('Черновик не удалён.');
         });
       },
-      back(choice) {
-        measurements.pause();
-        const requested = ++selection;
-        void editor.leave(choice, measurements.view().draftKey).then((left) => {
-          if (!active || selection !== requested) return;
-          if (left) {
-            measurements.close();
-            if (returnToQuarter) {
-              returnToQuarter = false;
-              openQuarter();
-              return;
-            }
-          } else if (choice === 'stay') measurements.pause(false);
-          if (left || choice === 'stay') refresh();
-        });
+      back: goalBack,
+      showJournal() {
+        if (!editor.view().key) enterJournal();
+        else {
+          goToJournal = true;
+          goalBack();
+        }
       },
-      resolveWipe(choice) {
-        const requested = selection;
-        const { key } = measurements.view();
-        measurements.pause();
-        void editor.resolveWipe(choice).then(async () => {
-          if (!active || selection !== requested) return;
-          if (key && choice === 'discard' && !editor.view().wipe) await measurements.open(key);
-          else measurements.pause(false);
-          refresh();
-        });
+      journalBack,
+      showGoals() {
+        goToGoals = true;
+        journalBack();
+      },
+      answerWipe(choice, question) {
+        void respondToWipe(() => wipe.answer(choice, question));
+      },
+      retryWipe() {
+        void respondToWipe(() => wipe.retry());
       },
     });
     document.addEventListener('visibilitychange', refreshVisible);
@@ -337,41 +334,26 @@ function View() {
     window.addEventListener('pagehide', closeWeekly);
     void load(true);
     const draftWatch = setInterval(() => {
-      void editor.checkDraft();
-      void measurements.checkDraft();
+      for (const draftEditor of [editor, measurements]) void draftEditor.checkDraft();
+      if (journalVisible) void journal.checkAccess(journalHost.probeSyncReady);
     }, 500);
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', refreshVisible);
       window.removeEventListener('pagehide', closeWeekly);
-      clearTimeout(boundaryTimer);
+      weeklyUi.clearBoundary();
       clearInterval(draftWatch);
       overview.close();
       closeWeekly();
       measurements.close();
       editor.close();
+      journal.close();
     };
   }, [weeklyEvents]);
-
   if (!model || !actions) return <p role="status">{message}</p>;
   const { editor, view, measurements, measurementView } = model;
   const open = actions.open;
-  const quarterView =
-    quarter.screen === 'quarter' && !view.key
-      ? {
-          model: projectQuarterSnapshot(quarter.read, quarter.selection.key),
-          hookFailure,
-          onSelect: (key: string | null) => {
-            setQuarter((route) =>
-              route.screen === 'quarter'
-                ? { ...route, selection: { kind: 'explicit', key } }
-                : route,
-            );
-          },
-          onBack: actions.closeQuarter,
-          onClarify: actions.clarifyQuarter,
-        }
-      : undefined;
+  const quarterView = quarterViewFor(quarter, view.key, hookFailure, setQuarter, actions);
   return (
     <App
       editor={editor}
@@ -398,15 +380,17 @@ function View() {
       openQuarter={actions.openQuarter}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
-      resolveWipe={actions.resolveWipe}
+      wipeQuestion={renderWipe(wipeState, actions)}
       discard={actions.discard}
       create={(kind) => {
         open(`${kind}:${newId()}`);
       }}
       back={actions.back}
+      showJournal={actions.showJournal}
+      showGoals={actions.showGoals}
+      journal={renderJournal(section === 'journal', journalModel, journalReferences, actions)}
     />
   );
 }
-
 const root = document.getElementById('app');
 if (root) render(<View />, root);

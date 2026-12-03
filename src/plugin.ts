@@ -1,8 +1,14 @@
 // Entry of plugin.js: an es2020 IIFE script.
 import { isApplyingQuery, isCommand, isCompatibilityQuery } from './app/commands';
 import { isObject } from './core/records';
-import { apply, checkCompatibility } from './platform/sp-facade';
-import type { WeeklyIntentRequest, WeeklyMessageContext } from './platform/weekly-task-api';
+import type { WeeklyIntentRequest } from './platform/weekly-task-api';
+import { isJournalCommand } from './app/journal-apply';
+import {
+  apply,
+  applyJournal,
+  checkCompatibility,
+  validateJournalBinding,
+} from './platform/sp-facade';
 
 const compatibilityFailure = 'Только чтение. Не удалось проверить совместимость основы.';
 
@@ -39,9 +45,10 @@ function enqueue<T>(run: () => Promise<T>): Promise<T> {
 
 // The host binds the original iframe window and bridge generation before forwarding the body.
 if (typeof PluginAPI.onMessage === 'function') {
-  PluginAPI.onMessage((message: unknown, context?: WeeklyMessageContext) => {
+  PluginAPI.onMessage((message, context) => {
     if (isObject(message) && message.cmd === 'weeklyTaskIntent') {
-      if (!context?.isCurrent()) return Promise.reject(new Error('weeklyTaskUnavailable'));
+      if (!context || !('isCurrent' in context) || !context.isCurrent())
+        return Promise.reject(new Error('weeklyTaskUnavailable'));
       // The host has parsed the DTO and will compare it with the original before admission.
       const { mode, intent } = message as unknown as WeeklyIntentRequest;
       return context.runWeeklyIntent({ mode, intent }, (run) =>
@@ -58,15 +65,21 @@ if (typeof PluginAPI.onMessage === 'function') {
     if (isApplyingQuery(message)) return Promise.resolve(applying.has(message.requestId));
     if (!isCommand(message)) return Promise.reject(new Error('Некорректная команда плагина.'));
 
-    const { plan, requestId } = message;
+    const { requestId } = message;
     if (requestId !== undefined) {
       if (applying.has(requestId))
         return Promise.reject(new Error('План с таким идентификатором уже выполняется.'));
       applying.add(requestId);
     }
+    const binding = context && 'journalBinding' in context ? context.journalBinding : undefined;
+    const admission = isJournalCommand(message)
+      ? validateJournalBinding(binding)
+      : Promise.resolve(false);
     return enqueue(async () => {
       try {
-        return await apply(plan, message, editCooldowns);
+        return isJournalCommand(message)
+          ? await applyJournal(message, binding, admission, editCooldowns)
+          : await apply(message.plan, message, editCooldowns);
       } finally {
         if (requestId !== undefined) applying.delete(requestId);
       }

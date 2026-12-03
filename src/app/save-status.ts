@@ -14,7 +14,9 @@ export type SaveStatus =
 
 interface Dependencies {
   readonly read: (keys: readonly string[]) => Promise<PlanState>;
-  readonly readSaveState: (keys: string[]) => Promise<SaveState>;
+  readonly readSaveState: (
+    keys: string[],
+  ) => Promise<SaveState & { readonly canConfirm?: () => boolean }>;
   readonly now: () => number;
   readonly onStatus: (status: SaveStatus) => void;
 }
@@ -102,7 +104,10 @@ export function createSaveStatus({ read, readSaveState, now, onStatus }: Depende
       const snapshot = await read(keys);
       if (identity !== current) return;
       if (confirmed) since = now();
-      status = interpret(expected, reply, snapshot, now() - since);
+      const candidate = interpret(expected, reply, snapshot, now() - since);
+      // The binding can change while the snapshot is pending. Check it in the publication turn.
+      if (candidate.state === 'saved' && reply.canConfirm?.() === false) return;
+      status = candidate;
     } catch {
       if (confirmed) since = now();
     } finally {

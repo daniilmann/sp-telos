@@ -1,27 +1,38 @@
-import { canonicalJson } from '../core/records';
-import { claimDraft, isDraft, matchesExactDraft, putDraft } from './draft-store-put';
+import type { JournalDraftOperationV1 as DraftOperation } from '@super-productivity/plugin-api';
+import {
+  claimDraft,
+  FLUSH_TIMEOUT_MS,
+  isDraft,
+  matchesExactDraft,
+  mutate,
+  query,
+  readIntent,
+  STORE_NAME,
+} from './draft-store-put';
 import {
   createWeeklyDraftProbe,
   type PrepareWeeklyRemoval,
   type WeeklyRemoval,
 } from './draft-store-weekly-removal';
+import {
+  createDraftWipeTransactions,
+  WIPE_VERSION_KEY,
+  type DraftWipeTransactions,
+} from './draft-wipe';
 
-export { matchesExactDraft } from './draft-store-put';
+export { matchesExactDraft, sameDraft } from './draft-store-put';
 export type {
   WeeklyDraftInspection,
   WeeklyDraftProbe,
   WeeklyRemovalOutcome,
 } from './draft-store-weekly-removal';
 
-const DATABASE_NAME = 'sp-telos-drafts';
-const STORE_NAME = 'drafts';
-const WIPE_VERSION_KEY = 'meta:last-handled-wipe';
-const FLUSH_TIMEOUT_MS = 5000;
-
 export interface Draft {
   readonly fields: Readonly<Record<string, unknown>>;
   readonly baseVer: string;
   readonly at: number;
+  readonly intentId?: string;
+  readonly expectedWipe?: string;
 }
 
 export type DraftRead = {
@@ -37,10 +48,11 @@ export type FlushResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: 'failed' | 'timeout'; readonly keys: readonly string[] };
 
-export interface DraftStore {
+export interface DraftStore extends DraftWipeTransactions {
   read(key: string): Promise<DraftRead>;
   list(): Promise<{ readonly keys: readonly string[]; readonly failed: boolean }>;
   write(key: string, draft: Draft): void;
+  abandon(key: string, intentId: string): void;
   remove(key: string): void;
   claim(key: string, draft: Draft): Promise<boolean>;
   markObserved(
@@ -48,6 +60,7 @@ export interface DraftStore {
     expected: Draft,
     ver: string,
     stillCurrent: () => boolean,
+    fields?: Draft['fields'],
   ): Readonly<Outcome<'updated'>> | undefined;
   removeConfirmed(
     key: string,
@@ -66,32 +79,7 @@ export interface WeeklyDraftStore extends DraftStore {
   prepareWeeklyRemoval: PrepareWeeklyRemoval;
 }
 
-type Factory = Pick<IDBFactory, 'open'>;
-type Value = Draft | string | undefined;
-
-interface Pending {
-  readonly value: Value;
-  readonly condition: Condition | undefined;
-  readonly weekly: WeeklyRemoval | undefined;
-  failed: boolean;
-  running: boolean;
-  completion?: Promise<void>;
-}
-
-type Condition = (Guard<'removed'> | Guard<'updated'>) & {
-  readonly expected: Draft;
-  readonly stillCurrent: () => boolean;
-  readonly matchTime: boolean;
-};
-
-type Guard<T> = { readonly success: T; readonly outcome: Outcome<T> };
-
-export function sameDraft(observed: Draft | undefined, expected: Draft): boolean {
-  return (
-    observed?.baseVer === expected.baseVer &&
-    canonicalJson(observed.fields) === canonicalJson(expected.fields)
-  );
-}
+const DATABASE_NAME = 'sp-telos-drafts';
 
 function openDatabase(factory: Factory | undefined, invalidate: () => void): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -120,82 +108,56 @@ function openDatabase(factory: Factory | undefined, invalidate: () => void): Pro
   });
 }
 
-function mutate(
-  database: IDBDatabase,
-  key: string,
-  { value, condition }: Pending,
-  applicable: () => boolean,
-): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(STORE_NAME, 'readwrite');
-    let applied = false;
-    transaction.oncomplete = () => {
-      resolve(applied);
-    };
-    // Failed requests abort the transaction by default.
-    transaction.onabort = () => {
-      reject(transaction.error ?? new Error('Draft write aborted'));
-    };
-    const store = transaction.objectStore(STORE_NAME);
-    const matches = (stored: unknown) =>
-      condition !== undefined &&
-      (condition.matchTime
-        ? matchesExactDraft(stored, condition.expected)
-        : isDraft(stored) && sameDraft(stored, condition.expected)) &&
-      applicable();
-    if (value === undefined && condition) {
-      const stored: IDBRequest<unknown> = store.get(key);
-      stored.onsuccess = () => {
-        try {
-          if (!matches(stored.result)) return;
-          store.delete(key);
-          applied = true;
-        } catch {
-          transaction.abort();
-        }
-      };
-    } else if (value === undefined) store.delete(key);
-    else if (typeof value === 'string') store.put(value, key);
-    else
-      putDraft(transaction, store, key, value, {
-        replace(stored) {
-          applied = !condition || matches(stored);
-          return applied;
-        },
-      });
-  });
+type Factory = Pick<IDBFactory, 'open'>;
+export type DraftTransactionRunner = <Result>(
+  operation: DraftOperation,
+  use: (transaction: IDBTransaction) => Promise<Result>,
+) => Promise<Result>;
+type Value = Draft | string | undefined;
+
+export interface Pending {
+  readonly value: Value;
+  readonly condition: Condition | undefined;
+  readonly weekly: WeeklyRemoval | undefined;
+  failed: boolean;
+  running: boolean;
+  completion?: Promise<void>;
+  abandoned?: boolean;
 }
 
-function query<T>(
-  database: IDBDatabase,
-  request: (store: IDBObjectStore) => IDBRequest<T>,
-): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(STORE_NAME, 'readonly');
-    transaction.onabort = () => {
-      reject(transaction.error ?? new Error('Draft read aborted'));
-    };
-    const result = request(transaction.objectStore(STORE_NAME));
-    transaction.oncomplete = () => {
-      resolve(result.result);
-    };
-  });
-}
+type Condition = (Guard<'removed'> | Guard<'updated'>) & {
+  readonly expected: Draft;
+  readonly stillCurrent: () => boolean;
+  readonly matchTime: boolean;
+};
 
-export function createDraftStore(factory?: Factory): WeeklyDraftStore {
+type Guard<T> = { readonly success: T; readonly outcome: Outcome<T> };
+
+export function createDraftStore(
+  factory?: Factory,
+  runner?: DraftTransactionRunner,
+): WeeklyDraftStore {
   const pending = new Map<string, Pending>();
   const claims = new Set<string>();
   let connection: Promise<IDBDatabase> | undefined;
   let activeFlush: Promise<FlushResult> | undefined;
   let checkFlush: (() => void) | undefined;
+  const run = runner ?? localTransaction;
+  const readKinds = new Set(['read', 'list', 'wipe-snapshot']);
+
+  async function localTransaction<T>(
+    operation: DraftOperation,
+    apply: (tx: IDBTransaction) => Promise<T>,
+  ) {
+    const mode: IDBTransactionMode = readKinds.has(operation.kind) ? 'readonly' : 'readwrite';
+    return apply((await database()).transaction(STORE_NAME, mode));
+  }
 
   function database(): Promise<IDBDatabase> {
     if (connection) return connection;
-    const opening = openDatabase(factory, invalidate).catch((error: unknown) => {
-      invalidate();
-      throw error;
-    });
+    const opening = openDatabase(factory, invalidate);
     connection = opening;
+    void opening.catch(invalidate);
     return opening;
 
     function invalidate(): void {
@@ -206,14 +168,19 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
   async function persist(key: string, attempted: Pending): Promise<void> {
     attempted.running = true;
     const { condition } = attempted;
-    const applicable = () => pending.get(key) === attempted && condition?.stillCurrent() === true;
+    const applicable = () =>
+      pending.get(key) === attempted && !attempted.abandoned && condition?.stillCurrent() === true;
     try {
-      if (attempted.weekly) await attempted.weekly(() => pending.get(key) === attempted);
+      if (attempted.weekly)
+        await attempted.weekly(() => pending.get(key) === attempted && !attempted.abandoned);
       else {
-        const connected = await database();
-        // Opening the database can outlast both the confirmation and a flush deadline.
-        const applied =
-          (!condition || applicable()) && (await mutate(connected, key, attempted, applicable));
+        const mutation = condition ? 'update' : 'write';
+        const kind = attempted.value === undefined ? 'remove' : mutation;
+        const operation: DraftOperation =
+          key === WIPE_VERSION_KEY ? { kind: 'wipe-mark', key } : { kind, key };
+        const applied = await (!condition || applicable()
+          ? run(operation, (tx) => mutate(tx, key, attempted, applicable))
+          : false);
         if (condition) condition.outcome.state = applied ? condition.success : 'skipped';
       }
     } catch {
@@ -222,7 +189,8 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       if (condition && (revoked || latest !== attempted)) {
         condition.outcome.state = 'skipped';
       }
-      if (revoked || (attempted.weekly && latest === attempted)) pending.delete(key);
+      if (revoked || latest?.abandoned || (attempted.weekly && latest === attempted))
+        pending.delete(key);
       else if (latest) {
         latest.running = false;
         latest.failed = true;
@@ -232,8 +200,8 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     }
 
     const latest = pending.get(key);
-    // Retire only this attempt, whether it committed or was skipped.
-    if (latest === attempted) pending.delete(key);
+    // Retire the completed attempt or an abandoned successor.
+    if (latest === attempted || latest?.abandoned) pending.delete(key);
     else if (latest) {
       latest.failed = false;
       void persist(key, latest);
@@ -272,14 +240,11 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       }, FLUSH_TIMEOUT_MS);
 
       checkFlush = () => {
-        if (pending.size === 0) {
-          finish({ ok: true });
-          return;
-        }
-        const failed = [...pending]
-          .filter(([, intent]) => intent.failed && !intent.running)
+        const keys = [...pending]
+          .filter(([, item]) => item.failed && !item.running)
           .map(([key]) => key);
-        if (failed.length > 0) finish({ ok: false, reason: 'failed', keys: failed });
+        if (pending.size === 0) finish({ ok: true });
+        else if (keys.length > 0) finish({ ok: false, reason: 'failed', keys });
       };
 
       for (const [key, intent] of pending) {
@@ -291,26 +256,20 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
 
   function visibleIntent(key: string): Pending | undefined {
     const intent = pending.get(key);
-    return intent?.weekly || intent?.condition?.stillCurrent() === false ? undefined : intent;
+    return intent?.weekly || intent?.abandoned || intent?.condition?.stillCurrent() === false
+      ? undefined
+      : intent;
   }
 
-  function readIntent(intent: Pending | undefined, failed = intent?.failed ?? false): DraftRead {
-    const value = intent?.value;
-    return {
-      value: isDraft(value) ? structuredClone(value) : undefined,
-      failed,
-      ...(intent?.condition?.success === 'removed' && {
-        confirmedRemoval: intent.condition.outcome,
-      }),
-    };
-  }
+  const readStored = (key: string) =>
+    run({ kind: 'read', key }, (tx) => query<unknown>(tx, (store) => store.get(key)));
 
   async function read(key: string): Promise<DraftRead> {
     const intent = visibleIntent(key);
     if (intent) return readIntent(intent);
 
     try {
-      const value = await query<unknown>(await database(), (store) => store.get(key));
+      const value = await readStored(key);
       const latest = visibleIntent(key);
       if (latest) return readIntent(latest);
       if (value === undefined || isDraft(value)) return { value, failed: false };
@@ -330,9 +289,7 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     claims.add(key);
     try {
       const claimed = await claimDraft(
-        database(),
-        STORE_NAME,
-        FLUSH_TIMEOUT_MS,
+        run,
         key,
         structuredClone(draft),
         () => !pending.has(key),
@@ -345,13 +302,14 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
   }
 
   return {
+    ...createDraftWipeTransactions(run, isDraft, (key) => pending.has(key) || claims.has(key)),
     flush,
     read,
     async list() {
       let keys: IDBValidKey[] = [];
       let failed = false;
       try {
-        keys = await query(await database(), (store) => store.getAllKeys());
+        keys = await run({ kind: 'list' }, (tx) => query(tx, (store) => store.getAllKeys()));
       } catch {
         failed = true;
       }
@@ -370,6 +328,18 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       enqueue(key, structuredClone(draft));
     },
+    abandon(key, intentId) {
+      const intent = pending.get(key);
+      const value = intent?.value;
+      if (!intent || !isDraft(value) || value.intentId !== intentId) return;
+      // Keep the key occupied until the started transaction settles.
+      if (intent.running) intent.abandoned = true;
+      else {
+        if (intent.condition) intent.condition.outcome.state = 'skipped';
+        pending.delete(key);
+      }
+      checkFlush?.();
+    },
     remove(key) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       enqueue(key, undefined);
@@ -380,21 +350,15 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
       const current = pending.get(key);
       return current?.weekly ? current.completion : undefined;
     },
-    markObserved(key, expected, ver, stillCurrent) {
+    markObserved(key, expected, ver, stillCurrent, fields = expected.fields) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       if (pending.has(key)) return undefined;
       const outcome: Outcome<'updated'> = { state: 'pending' };
       const original = structuredClone(expected);
       enqueue(
         key,
-        { ...original, baseVer: ver },
-        {
-          expected: original,
-          stillCurrent,
-          outcome,
-          success: 'updated',
-          matchTime: true,
-        },
+        { ...original, baseVer: ver, fields: structuredClone(fields) },
+        { expected: original, stillCurrent, outcome, success: 'updated', matchTime: true },
       );
       return outcome;
     },
@@ -408,21 +372,53 @@ export function createDraftStore(factory?: Factory): WeeklyDraftStore {
     async prepareWeeklyRemoval(key, expected, isCurrent, signal, replacement) {
       if (key === WIPE_VERSION_KEY) throw new Error('Reserved draft key');
       const original = structuredClone(expected);
-      return createWeeklyDraftProbe(await database(), STORE_NAME, key, {
+      let boundTransaction: IDBTransaction;
+      const source = runner
+        ? ({ transaction: () => boundTransaction } as unknown as IDBDatabase)
+        : await database();
+      let reportFailure: () => undefined = () => undefined;
+      const probe = createWeeklyDraftProbe(source, STORE_NAME, key, {
         current: isCurrent,
         signal,
         isFree: () => !pending.has(key) && !claims.has(key),
         matches: (stored) => matchesExactDraft(stored, original),
         ...(replacement && { replacement }),
         enqueue: (weekly) => {
-          enqueue(key, undefined, undefined, weekly);
+          enqueue(
+            key,
+            undefined,
+            undefined,
+            runner
+              ? async (ownsKey) => {
+                  const state = { started: false };
+                  try {
+                    await run({ kind: 'remove', key }, (tx) => {
+                      state.started = true;
+                      boundTransaction = tx;
+                      return weekly(ownsKey);
+                    });
+                  } catch (error) {
+                    if (!state.started && !signal.aborted && isCurrent()) reportFailure();
+                    throw error;
+                  }
+                }
+              : weekly,
+          );
         },
       });
+      return Object.assign(
+        (...args: Parameters<typeof probe>) => {
+          reportFailure = args[2];
+          probe(...args);
+          return undefined;
+        },
+        { queuedRemoval: probe.queuedRemoval, onCommit: probe.onCommit },
+      );
     },
     async readWipeVersion() {
       const intent = pending.get(WIPE_VERSION_KEY);
       if (intent && typeof intent.value === 'string') return intent.value;
-      const stored = await query<unknown>(await database(), (store) => store.get(WIPE_VERSION_KEY));
+      const stored = await readStored(WIPE_VERSION_KEY);
       const value = pending.get(WIPE_VERSION_KEY)?.value ?? stored;
       return typeof value === 'string' ? value : undefined;
     },

@@ -2,6 +2,11 @@
 import type { ApplyingQuery, Command, CompatibilityQuery } from '../app/commands';
 import type { Plan } from '../core/plan';
 import {
+  readJournalApplyResponse,
+  type JournalApplyCommand,
+  type JournalApplyOutcome,
+} from '../app/journal-apply';
+import {
   createHostFacade,
   newId,
   type EditorFacade,
@@ -14,6 +19,7 @@ import { bindWeeklyIntentMethods, bindWeeklyTaskReader } from './weekly-tasks';
 
 const TIMEOUT_MS = 30_000;
 const INCOMPLETE_MS = 60_000;
+const DOCUMENT_BINDING_ATTRIBUTE = 'data-sp-save-document';
 
 interface SendOptions {
   readonly onIncomplete?: HandoffObserver;
@@ -29,11 +35,47 @@ type ApplyRequest = Omit<Command, 'expectedWipe' | 'byteCheck'> & {
 interface Reply {
   readonly type?: unknown;
   readonly messageId?: unknown;
+  readonly documentBinding?: unknown;
   readonly result?: unknown;
   readonly error?: unknown;
 }
 
-const pending = new Map<string, (reply: Reply) => void>();
+interface BoundDocument {
+  readonly document: Document;
+  readonly binding: string;
+}
+
+const pending = new Map<
+  string,
+  { readonly origin: BoundDocument | undefined; readonly complete: (reply: Reply) => void }
+>();
+
+function readDocumentBinding(document: Document): string | undefined {
+  const root = document.documentElement as HTMLElement | null;
+  return root?.getAttribute(DOCUMENT_BINDING_ATTRIBUTE) ?? undefined;
+}
+
+function requestDocument(): BoundDocument | undefined {
+  // Older hosts stamp the document for save-state calls but do not echo it for MESSAGE.
+  if (
+    typeof PluginAPI === 'undefined' ||
+    typeof PluginAPI.getJournalProfileCapability !== 'function'
+  )
+    return;
+  const document = window.document;
+  const binding = readDocumentBinding(document);
+  if (binding) return { document, binding };
+}
+
+function isLiveDocument({ document, binding }: BoundDocument): boolean {
+  const frame = window.frameElement;
+  return (
+    frame?.isConnected === true &&
+    'contentDocument' in frame &&
+    frame.contentDocument === document &&
+    readDocumentBinding(document) === binding
+  );
+}
 
 window.addEventListener('message', (event: MessageEvent<Reply | null>) => {
   if (event.source !== window.parent) return;
@@ -45,31 +87,52 @@ window.addEventListener('message', (event: MessageEvent<Reply | null>) => {
   ) {
     return;
   }
-  const complete = pending.get(data.messageId);
+  const request = pending.get(data.messageId);
+  if (!request || data.documentBinding !== request.origin?.binding) return;
+  if (request.origin && !isLiveDocument(request.origin)) return;
   pending.delete(data.messageId);
-  complete?.(data);
+  request.complete(data);
 });
 
 export function send(message: ApplyRequest, options?: SendOptions): Promise<PlanHandoff>;
-export function send(message: CompatibilityQuery): Promise<unknown>;
+export function send(message: CompatibilityQuery | ApplyingQuery): Promise<unknown>;
 export function send(
-  message: ApplyRequest | CompatibilityQuery,
+  message: ApplyRequest | CompatibilityQuery | ApplyingQuery,
   options: SendOptions = {},
 ): Promise<unknown> {
   return sendRequest(message, options);
 }
 
+export function sendJournalApply(command: JournalApplyCommand): {
+  requestId: string;
+  outcome: Promise<JournalApplyOutcome>;
+} {
+  const requestId = newId();
+  const plan = { ...command.plan, writes: command.plan.writes.map((write) => ({ ...write })) };
+  const outcome = sendRequest({ ...command, plan }, {}, requestId).then(
+    (response): JournalApplyOutcome => ({
+      ...readJournalApplyResponse(response, plan),
+      requestId,
+    }),
+    (): JournalApplyOutcome => ({ kind: 'unknown', requestId }),
+  );
+  return { requestId, outcome };
+}
+
 function sendRequest(
   message: ApplyRequest | CompatibilityQuery | ApplyingQuery,
   options: SendOptions = {},
+  journalRequestId?: string,
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const messageId = newId();
+    const messageId = journalRequestId ?? newId();
+    const origin = requestDocument();
+    const legacyApply = journalRequestId === undefined && message.cmd === 'apply';
     let timedOut = false;
     const deadline = setTimeout(() => {
       timedOut = true;
       reject(new Error('Состояние неизвестно'));
-      if (message.cmd === 'apply') {
+      if (legacyApply) {
         const keys = message.plan.writes.map(({ key }) => key);
         void createHostFacade()
           .read(keys)
@@ -81,33 +144,35 @@ function sendRequest(
         pending.delete(messageId);
       }
     }, TIMEOUT_MS);
-    const incomplete =
-      message.cmd === 'apply'
-        ? setTimeout(() => {
-            pending.delete(messageId);
-            const { onIncomplete } = options;
-            if (onIncomplete === undefined) return;
-            void sendRequest({ cmd: 'isApplying', requestId: messageId }).then(
-              (isApplying) => {
-                if (isApplying === true)
-                  onIncomplete('Запись не завершена — перезапустите приложение');
-              },
-              () => {
-                // The outcome is still unknown if the status request fails.
-              },
-            );
-          }, INCOMPLETE_MS)
-        : undefined;
+    const incomplete = legacyApply
+      ? setTimeout(() => {
+          pending.delete(messageId);
+          const { onIncomplete } = options;
+          if (onIncomplete === undefined) return;
+          void sendRequest({ cmd: 'isApplying', requestId: messageId }).then(
+            (isApplying) => {
+              if (isApplying === true)
+                onIncomplete('Запись не завершена — перезапустите приложение');
+            },
+            () => {
+              // The outcome is still unknown if the status request fails.
+            },
+          );
+        }, INCOMPLETE_MS)
+      : undefined;
 
-    pending.set(messageId, (reply) => {
-      clearTimeout(deadline);
-      clearTimeout(incomplete);
-      if (timedOut) return;
-      if (reply.type === 'PLUGIN_MESSAGE_ERROR') {
-        reject(new Error(typeof reply.error === 'string' ? reply.error : 'Ошибка записи плана.'));
-      } else {
-        resolve(reply.result);
-      }
+    pending.set(messageId, {
+      origin,
+      complete(reply) {
+        clearTimeout(deadline);
+        clearTimeout(incomplete);
+        if (timedOut) return;
+        if (reply.type === 'PLUGIN_MESSAGE_ERROR') {
+          reject(new Error(typeof reply.error === 'string' ? reply.error : 'Ошибка записи плана.'));
+        } else {
+          resolve(reply.result);
+        }
+      },
     });
     try {
       const observer = options.onIncomplete;
@@ -120,11 +185,21 @@ function sendRequest(
               ...(observer?.paceEditing && { paceEditing: true }),
               ...(observer?.expectedWipe !== undefined && {
                 expectedWipe: observer.expectedWipe,
+              }),
+              ...(observer?.byteCheck !== undefined && {
                 byteCheck: observer.byteCheck,
               }),
             }
           : message;
-      window.parent.postMessage({ type: 'PLUGIN_MESSAGE', messageId, message: body }, '*');
+      window.parent.postMessage(
+        {
+          type: 'PLUGIN_MESSAGE',
+          messageId,
+          ...(origin && { documentBinding: origin.binding }),
+          message: body,
+        },
+        '*',
+      );
     } catch (error) {
       pending.delete(messageId);
       clearTimeout(deadline);
