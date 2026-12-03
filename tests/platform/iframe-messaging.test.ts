@@ -10,6 +10,7 @@ import {
   createFakeHost,
   goalWrite,
   manualPlan,
+  replyToPluginMessage,
   versionOf,
 } from '../fakes/fake-facade';
 
@@ -18,13 +19,7 @@ type Request = {
   readonly messageId: string;
   readonly message: Command | { readonly cmd: 'isApplying'; readonly requestId: string };
 };
-type Reply =
-  | {
-      readonly type: 'PLUGIN_MESSAGE_RESPONSE';
-      readonly messageId: string;
-      readonly result: unknown;
-    }
-  | { readonly type: 'PLUGIN_MESSAGE_ERROR'; readonly messageId: string; readonly error: string };
+type Reply = Awaited<ReturnType<typeof replyToPluginMessage>>;
 
 const original = goalWrite(1, 11);
 const initial = applyPlan(EMPTY_STATE, manualPlan(original));
@@ -74,14 +69,7 @@ function createBridge(host: Awaited<ReturnType<typeof startHost>>) {
         // PluginIndexComponent binds sender and generation before routing PLUGIN_MESSAGE.
         if (source !== currentWindow || boundGeneration !== generation) return;
         if (data.type !== 'PLUGIN_MESSAGE' || !data.messageId) return;
-        const answer = await host.deliver(data.message).then<Reply, Reply>(
-          (result) => ({ type: 'PLUGIN_MESSAGE_RESPONSE', messageId: data.messageId, result }),
-          (error: unknown) => ({
-            type: 'PLUGIN_MESSAGE_ERROR',
-            messageId: data.messageId,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        const answer = await replyToPluginMessage(host, data);
         // Legacy PLUGIN_MESSAGE replies are addressed to event.source. A closed
         // document cannot receive them.
         if (source === currentWindow && !dropReply?.(answer, data.message)) reply(answer);
@@ -160,6 +148,13 @@ const invalidFactCommands = [
   ['wrong record type', { ...factCommand, plan: manualPlan({ ...fact, value: edit.value }) }],
   ['missing plan v', { ...factCommand, plan: noVersion }],
 ] as const;
+
+it('returns the original PlanHandoff for a goal through the iframe bridge', async () => {
+  const host = await startHost();
+  const { send } = await createBridge(host).open();
+  await expect(send(command())).resolves.toEqual({ transferred: 1, total: 1, writes: [edit] });
+  expect(host.api.persistDataSynced).toHaveBeenCalledExactlyOnceWith(edit.value, edit.key);
+});
 
 it('queues a valid fact command and rejects malformed commands before enqueueing', async () => {
   const host = await startHost(factEntries);

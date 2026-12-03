@@ -5,12 +5,13 @@ import {
   isModelVersion,
   isObject,
   isUuid,
+  JOURNAL_ENTRY_PREFIX,
   MAX_RECORD_BYTES,
   MODEL_VERSION,
   recordByteLength,
   splitRecord,
+  type DecodedRecord,
   type RecordInput,
-  type StoredRecord,
 } from './records';
 
 export { MODEL_VERSION };
@@ -95,14 +96,14 @@ type Classification =
   | { readonly ok: true; readonly writes: readonly PlanWrite[] }
   | { readonly ok: false; readonly reason: Rejection };
 
-function asKr(record?: StoredRecord) {
+function asKr(record?: DecodedRecord) {
   return record && 'kind' in record && record.kind === 'kr' ? record : undefined;
 }
 
 function preservesHistory(
   origin: PlanOrigin,
-  target: StoredRecord,
-  current?: StoredRecord,
+  target: DecodedRecord,
+  current?: DecodedRecord,
 ): boolean {
   const targetKr = asKr(target);
   const currentKr = asKr(current);
@@ -121,13 +122,16 @@ function preservesHistory(
   return expected.ok && canonicalJson(expected.value) === canonicalJson(targetBody);
 }
 
-function preservesSourceReference(target: StoredRecord, current: StoredRecord): boolean {
+function preservesRecordIdentity(target: DecodedRecord, current: DecodedRecord): boolean {
   if (!('kind' in target) || !('kind' in current)) return true;
   if (target.kind === 'initiative' && current.kind === 'initiative') {
     return target.projectKey === current.projectKey;
   }
   if (target.kind === 'task-meta' && current.kind === 'task-meta') {
     return target.taskKey === current.taskKey;
+  }
+  if (target.kind === 'journal-entry' && current.kind === 'journal-entry') {
+    return target.createdAt === current.createdAt;
   }
   return true;
 }
@@ -136,7 +140,8 @@ function classifyWrite(
   state: PlanState,
   origin: PlanOrigin,
   write: PlanWrite,
-  target: StoredRecord,
+  target: DecodedRecord,
+  journal: boolean,
 ): 'write' | 'replay' | Rejection {
   if (write.base === target.ver) return 'invalid';
   if (state.unreadKeys?.includes(write.key)) return 'invalid';
@@ -158,10 +163,13 @@ function classifyWrite(
   if (!current.ok) return current.reason;
   if (current.value.ver === target.ver) return raw === write.value ? 'replay' : 'invalid';
 
-  if (current.value.ver !== write.base || ('deleted' in current.value && !('deleted' in target))) {
+  if (
+    current.value.ver !== write.base ||
+    ('deleted' in current.value && (journal || !('deleted' in target)))
+  ) {
     return 'stale';
   }
-  if (!preservesSourceReference(target, current.value)) return 'invalid';
+  if (!preservesRecordIdentity(target, current.value)) return 'invalid';
 
   const currentHistory = asKr(current.value)?.history;
   if (currentHistory?.length && recordByteLength(raw) === MAX_RECORD_BYTES) return 'history';
@@ -185,7 +193,17 @@ export function classifyPlan(state: PlanState, plan: Plan): Classification {
     if (versions.has(target.value.ver)) return { ok: false, reason: 'invalid' };
     versions.add(target.value.ver);
 
-    const classified = classifyWrite(state, plan.origin, write, target.value);
+    const journal = write.key.startsWith(JOURNAL_ENTRY_PREFIX);
+    if (
+      journal &&
+      (plan.origin !== 'manual' ||
+        plan.writes.length !== 1 ||
+        ('deleted' in target.value && write.base === 'absent'))
+    ) {
+      return { ok: false, reason: 'invalid' };
+    }
+
+    const classified = classifyWrite(state, plan.origin, write, target.value, journal);
     if (classified !== 'write' && classified !== 'replay') {
       return { ok: false, reason: classified };
     }

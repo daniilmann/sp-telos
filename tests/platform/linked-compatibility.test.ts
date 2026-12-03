@@ -1,3 +1,4 @@
+import type { JournalProfileBindingV1, JournalExecutorApiV1 } from '@super-productivity/plugin-api';
 import { build } from 'esbuild';
 import { Buffer } from 'node:buffer';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -5,10 +6,11 @@ import {
   canonicalJson,
   decodeRecord,
   MODEL_VERSION,
+  JOURNAL_ENTRY_PREFIX,
   RECORD_PREFIXES,
   WIPE_KEY,
 } from '../../src/core/records';
-import { createHostFacade } from '../../src/platform/facade';
+import { createHostFacade, readRecords } from '../../src/platform/facade';
 import {
   createFakeHost,
   goalWrite,
@@ -280,5 +282,146 @@ describe('Enter read-only at startup and recheck before each plan', () => {
       expect.arrayContaining(RECORD_PREFIXES.map((key) => [key])),
     );
     expect(host.api.persistDataSynced).not.toHaveBeenCalled();
+  });
+});
+
+describe('J12 journal target and partial collection reads', () => {
+  const key = `${JOURNAL_ENTRY_PREFIX}30000000-0000-4000-8000-000000000012`;
+  const sibling = `${JOURNAL_ENTRY_PREFIX}30000000-0000-4000-8000-000000000013`;
+  const record = {
+    v: MODEL_VERSION,
+    ver: nextVersion,
+    at: 30,
+    kind: 'journal-entry',
+    createdAt: 20,
+    text: 'Entry',
+  };
+  const value = canonicalJson(record);
+  const binding = 'read-profile' as JournalProfileBindingV1;
+
+  function journalHost(entries: Record<string, string> = {}) {
+    const host = createFakeHost({ entries });
+    const api = {
+      ...host.api,
+      validateJournalProfileBinding: vi
+        .fn<JournalExecutorApiV1['validateJournalProfileBinding']>()
+        .mockResolvedValue(true),
+      captureJournalWrite: vi
+        .fn<JournalExecutorApiV1['captureJournalWrite']>()
+        .mockResolvedValue({ state: 'committed', transferred: 1 }),
+    };
+    vi.stubGlobal('PluginAPI', api);
+    return { host, api };
+  }
+
+  function noWrites(api: ReturnType<typeof journalHost>['api']) {
+    expect(api.captureJournalWrite).not.toHaveBeenCalled();
+    expect(api.persistDataSynced).not.toHaveBeenCalled();
+    expect(api.triggerSync).not.toHaveBeenCalled();
+  }
+
+  it.each(['listed', 'direct only', 'empty', 'other key with the same prefix'] as const)(
+    'establishes a readable target from %s',
+    async (source) => {
+      const entries = source === 'listed' ? { [key]: value } : {};
+      const { api } = journalHost(entries);
+      if (source === 'direct only')
+        api.loadSyncedData.mockImplementation((id) => Promise.resolve(id === key ? value : null));
+      if (source === 'other key with the same prefix') {
+        api.listSyncedDataKeys.mockImplementation((prefix) =>
+          Promise.resolve(prefix === key ? [`${key}-other`] : []),
+        );
+      }
+      const snapshot = await createHostFacade().read([key]);
+      expect.soft(snapshot.entries).toEqual(source === 'direct only' ? { [key]: value } : entries);
+      expect.soft(snapshot.readOnlyReason).toBeUndefined();
+      expect.soft(snapshot.unreadKeys ?? []).toEqual([]);
+      expect.soft(api.loadSyncedData).toHaveBeenCalledWith(key);
+      if (source !== 'listed' && source !== 'direct only')
+        expect.soft(api.listSyncedDataKeys).toHaveBeenCalledWith(key);
+      noWrites(api);
+    },
+  );
+
+  it.each(['initial listing', 'late listing'] as const)(
+    'keeps a null target occupied when it appears in the %s',
+    async (arrival) => {
+      const entries =
+        arrival === 'initial listing' ? { [sibling]: value, [key]: '{' } : { [sibling]: value };
+      const { host, api } = journalHost(entries);
+      const load = api.loadSyncedData.getMockImplementation()!;
+      const list = api.listSyncedDataKeys.getMockImplementation()!;
+      api.listSyncedDataKeys.mockImplementation((prefix) =>
+        prefix === key && arrival === 'initial listing' ? Promise.resolve([]) : list(prefix),
+      );
+      api.loadSyncedData.mockImplementation(async (id) => {
+        if (id !== key) return load(id);
+        if (arrival === 'late listing') host.receiveSync(key, '{');
+        return null;
+      });
+      const snapshot = await readRecords([key]);
+      expect.soft(snapshot.entries).toEqual({ [sibling]: value });
+      expect.soft(snapshot.unreadKeys ?? []).toContain(key);
+      const direct = api.loadSyncedData.mock.calls.findIndex(([id]) => id === key);
+      const exact = api.listSyncedDataKeys.mock.calls.findIndex(([prefix]) => prefix === key);
+      expect
+        .soft(api.listSyncedDataKeys.mock.invocationCallOrder[exact] ?? -1)
+        .toBeGreaterThan(api.loadSyncedData.mock.invocationCallOrder[direct]!);
+      noWrites(api);
+    },
+  );
+
+  const faults = ['collection list', 'direct read', 'exact list'] as const;
+  it.each(faults.flatMap((edge) => [false, true].map((timeout) => ({ edge, timeout }))))(
+    'keeps valid bytes on a $edge failure (timeout=$timeout)',
+    async ({ edge, timeout }) => {
+      const { api } = journalHost({ [sibling]: value, [known.key]: known.value });
+      const list = api.listSyncedDataKeys.getMockImplementation()!;
+      const load = api.loadSyncedData.getMockImplementation()!;
+      const failure = new Error(timeout ? 'API call timeout' : 'Host read refused');
+      api.listSyncedDataKeys.mockImplementation(async (prefix) => {
+        if (
+          prefix === (edge === 'collection list' ? JOURNAL_ENTRY_PREFIX : key) &&
+          edge !== 'direct read'
+        )
+          throw failure;
+        return list(prefix);
+      });
+      api.loadSyncedData.mockImplementation(async (id) => {
+        if (id === key && edge === 'direct read') throw failure;
+        return load(id);
+      });
+      const snapshot = await readRecords([key, sibling]);
+      expect.soft(snapshot.entries).toEqual({ [sibling]: value, [known.key]: known.value });
+      expect.soft(snapshot.readOnlyReason).toEqual(expect.any(String));
+      if (edge !== 'collection list') expect.soft(snapshot.unreadKeys ?? []).toContain(key);
+      noWrites(api);
+    },
+  );
+
+  it('blocks an apparently empty target in the queue when the exact list exposes a damaged key', async () => {
+    const { host, api } = journalHost();
+    await import('../../src/plugin');
+    await host.ready();
+    const load = api.loadSyncedData.getMockImplementation()!;
+    api.loadSyncedData.mockImplementation(async (id) => {
+      if (id !== key) return load(id);
+      host.receiveSync(key, '{');
+      return null;
+    });
+    const command = {
+      cmd: 'apply',
+      plan: manualPlan({ key, base: 'absent', value }),
+      expectedWipe: 'absent',
+      forceSync: true,
+      requestId: nextVersion,
+    };
+    const result = await host
+      .deliver(command, { journalBinding: binding })
+      .catch((error: unknown) => error);
+    expect.soft(result).toEqual({ kind: 'rejected', code: 'plan-precondition' });
+    expect.soft(api.listSyncedDataKeys).toHaveBeenCalledWith(key);
+    expect(host.committed().entries[key]).toBe('{');
+    noWrites(api);
   });
 });

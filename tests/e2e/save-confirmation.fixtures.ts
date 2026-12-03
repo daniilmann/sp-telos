@@ -114,11 +114,9 @@ export async function create(profile: StandProfile, title: string) {
   return submit(profile, title);
 }
 
-export async function confirm(
-  profile: StandProfile,
-  write: { key: string; value: string },
-  trigger = true,
-) {
+type SavedWrite = { key: string; value: string };
+
+export async function confirm(profile: StandProfile, write: SavedWrite, trigger = true) {
   await expect(async () => {
     if (trigger) await sync(form(profile));
     expect((await status(form(profile), [write.key])).keys).toEqual({
@@ -151,39 +149,40 @@ export async function snapshot(body: Locator) {
   }, RECORD_PREFIXES);
 }
 
-async function idb<T>(
-  body: Locator,
-  database: string,
-  store: string,
-  query: { key: string } | 'keys' | 'all',
-): Promise<T | undefined> {
-  return body.evaluate(
-    (_body, names) =>
-      new Promise<T | undefined>((resolve, reject) => {
-        const request = indexedDB.open(names.database);
-        request.onupgradeneeded = () => request.transaction?.abort();
-        request.onerror = () => {
-          reject(request.error ?? new Error('IDB open failed'));
+type IdbQuery = { key: string } | 'keys' | 'all';
+
+export function idb<T>(body: Locator, database: string, store: string, query: IdbQuery) {
+  const options = { database, store, query };
+  return body.evaluate(async (_body, { database, store, query }) => {
+    const db = await new Promise<IDBDatabase | undefined>((resolve, reject) => {
+      const request = indexedDB.open(database);
+      request.onupgradeneeded = () => {
+        // With no version specified, an upgrade would create a new database.
+        request.transaction!.abort();
+        resolve(undefined);
+      };
+      request.onsuccess = request.onerror = ({ type }) => {
+        if (type === 'success') resolve(request.result);
+        else reject(request.error ?? new Error('IDB open failed'));
+      };
+    });
+    if (!db) return undefined;
+    try {
+      if (!db.objectStoreNames.contains(store)) return undefined;
+      const tx = db.transaction(store, 'readonly');
+      const rows = tx.objectStore(store);
+      const collection = query === 'all' ? 'getAll' : 'getAllKeys';
+      const read = typeof query === 'string' ? rows[collection]() : rows.get(query.key);
+      return await new Promise<T | undefined>((resolve, reject) => {
+        tx.oncomplete = tx.onabort = ({ type }) => {
+          if (type === 'complete') resolve(read.result as T | undefined);
+          else reject(tx.error ?? new Error('IDB read aborted'));
         };
-        request.onsuccess = () => {
-          const db = request.result;
-          const tx = db.transaction(names.store, 'readonly');
-          const rows = tx.objectStore(names.store);
-          const readCollection = names.query === 'all' ? rows.getAll : rows.getAllKeys;
-          const read =
-            typeof names.query === 'string' ? readCollection.call(rows) : rows.get(names.query.key);
-          tx.oncomplete = () => {
-            db.close();
-            resolve(read.result as T | undefined);
-          };
-          tx.onabort = () => {
-            db.close();
-            reject(tx.error ?? new Error('IDB read aborted'));
-          };
-        };
-      }),
-    { database, store, query },
-  );
+      });
+    } finally {
+      db.close();
+    }
+  }, options);
 }
 
 export const draft = (body: Locator, key: string) =>
@@ -206,7 +205,7 @@ type JournalRow = {
 
 export async function committedWrite(
   profile: StandProfile,
-  { key, value }: { key: string; value: string },
+  { key, value }: SavedWrite,
   pluginId = 'sp-telos',
 ) {
   const entityId = `${pluginId}:${key}`;
@@ -230,79 +229,86 @@ export async function committedWrite(
   return { id: operation.id, clientId: operation.c };
 }
 
-export async function pauseDraft(
-  body: Locator,
-  key: string,
-  method: 'put' | 'delete',
-  abort = false,
-) {
-  const barrier = await body.evaluateHandle(
-    (_body, wait) => {
-      const proto = IDBObjectStore.prototype;
+type DraftMutation = 'put' | 'delete';
+
+export async function pauseDraft(body: Locator, key: string, method: DraftMutation, abort = false) {
+  await using element = (await body.elementHandle())!;
+  await using iframe = await (await element.ownerFrame())!.frameElement();
+  // Keep the barrier in the host so it can still release a transaction after the iframe is gone.
+  const barrier = await iframe.evaluateHandle(
+    (element, { key, method, abort }) => {
+      const child = (element as HTMLIFrameElement).contentWindow as Window &
+        typeof globalThis & { PluginAPI: typeof PluginAPI };
+      // V1 hands the plugin a host transaction. Older hosts use the iframe's own IndexedDB.
+      const realm = 'consumeJournalDraftGrant' in child.PluginAPI ? window : child;
+      const proto = realm.IDBObjectStore.prototype;
       const { put, delete: remove } = proto;
       const state = { entered: false, released: false, deletes: 0, outcome: '', reason: '' };
-      const matches = (store: IDBObjectStore, key: unknown) =>
-        key === wait.key &&
-        store.name === 'drafts' &&
-        store.transaction.db.name === 'sp-telos-drafts';
+      function unwrap() {
+        child.removeEventListener('pagehide', unwrap);
+        if (proto.put === wrappedPut) proto.put = put;
+        if (proto.delete === wrappedDelete) proto.delete = remove;
+      }
+      function unwrapWhenDone() {
+        // Deletion must still observe the queued close write, even if it requires a retry.
+        const observed = method === 'put' ? state.outcome : state.reason;
+        if (state.released && (!state.entered || observed)) unwrap();
+      }
+      const matches = (store: IDBObjectStore, id: unknown) =>
+        id === key && store.name === 'drafts' && store.transaction.db.name === 'sp-telos-drafts';
       function hold(store: IDBObjectStore) {
-        if (!state.released) {
-          store.count(wait.key).addEventListener('success', () => {
-            hold(store);
-          });
-        } else if (wait.abort) store.transaction.abort();
+        if (!state.released)
+          store.count(key).addEventListener('success', hold.bind(undefined, store));
+        else if (abort) store.transaction.abort();
       }
       function intercept(store: IDBObjectStore, request: IDBRequest) {
-        if (state.entered) return;
+        if (state.entered || state.released) return;
         state.entered = true;
         const finish = ({ type }: Event) => {
           state.outcome = type;
+          unwrapWhenDone();
         };
-        store.transaction.addEventListener('complete', finish);
-        store.transaction.addEventListener('abort', finish);
-        request.addEventListener('success', () => {
-          hold(store);
-        });
+        for (const event of ['complete', 'abort'])
+          store.transaction.addEventListener(event, finish);
+        request.addEventListener('success', hold.bind(undefined, store));
       }
-      proto.put = function (value: unknown, id?: IDBValidKey) {
+      function wrappedPut(this: IDBObjectStore, value: unknown, id?: IDBValidKey) {
         const request = put.call(this, value, id);
         if (!matches(this, id)) return request;
-        if (wait.method === 'put' && value && typeof value === 'object' && 'handoffVer' in value) {
+        if (method === 'put' && value && typeof value === 'object' && 'handoffVer' in value)
           intercept(this, request);
-        }
-        if (wait.method === 'delete' && state.entered) {
+        if (method === 'delete' && state.entered) {
           const fields = (value as Draft | undefined)?.fields;
           this.transaction.addEventListener('complete', () => {
-            if (fields?.action === 'close' && typeof fields.reason === 'string')
-              state.reason = fields.reason;
+            if (fields?.action !== 'close' || typeof fields.reason !== 'string') return;
+            state.reason = fields.reason;
+            unwrapWhenDone();
           });
         }
         return request;
-      };
-      proto.delete = function (id) {
+      }
+      function wrappedDelete(this: IDBObjectStore, id: IDBValidKey | IDBKeyRange) {
         const request = remove.call(this, id);
         if (matches(this, id)) {
           state.deletes += 1;
-          if (wait.method === 'delete') intercept(this, request);
+          if (method === 'delete') intercept(this, request);
         }
         return request;
-      };
-      return state;
+      }
+      Object.assign(proto, { put: wrappedPut, delete: wrappedDelete });
+      child.addEventListener('pagehide', unwrap, { once: true });
+      return { state, unwrapWhenDone };
     },
     { key, method, abort },
   );
-  return {
-    read: () => barrier.jsonValue(),
-    entered: () => expect.poll(async () => (await barrier.jsonValue()).entered).toBe(true),
-    release: () =>
-      body.evaluate(
-        (_body, state) => {
-          state.released = true;
-        },
-        barrier,
-        { timeout: 2_000 },
-      ),
-  };
+  const read = () => barrier.evaluate(({ state }) => state);
+  const release = () =>
+    barrier.evaluate(({ state, unwrapWhenDone }) => {
+      state.released = true;
+      unwrapWhenDone();
+    });
+  const entered = () => expect.poll(async () => (await read()).entered).toBe(true);
+  return { read, release, entered };
 }
 
 export async function planInIframe(body: Locator, plan: Plan) {

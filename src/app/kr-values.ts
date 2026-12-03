@@ -278,7 +278,7 @@ export function createKrValueEditor({ facade, drafts, now, newId, onChange }: De
     const key = reuseKey ? previous.key : records.KR_VALUE_PREFIX + newId();
     const expectedWipe = wipeVersion(target.snapshot) ?? absent;
     const fields = { krKey: target.key, value, expectedWipe, action };
-    const draft = { fields, baseVer: absent, at: now() };
+    const draft = { fields, baseVer: absent, at: now(), intentId: newId() };
     target.input = { key, ...fields, draft };
     target.error = target.message = target.draftMessage = target.saving = undefined;
     drafts.write(key, draft);

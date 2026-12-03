@@ -49,7 +49,7 @@ export function createGoalEditor({
   let submission: Submission | undefined;
   let handoffVer: string | undefined;
   let confirmation: DraftConfirmation | undefined;
-  let confirmedInput: Pick<EditorView, 'intent' | 'baseVer'> | undefined;
+  let confirmedInput: EditorView | undefined;
   const removeWithProof = createDraftRemoval(drafts);
   let scheduledSave:
     | { readonly timer: ReturnType<typeof setTimeout>; readonly cancel: () => void }
@@ -95,8 +95,8 @@ export function createGoalEditor({
     onChange?.();
   }
 
-  const currentDraft = () =>
-    editorDraft(view, confirmedInput?.intent ?? view.intent, now(), handoffVer);
+  const currentDraft = (input = confirmedInput ?? view) =>
+    editorDraft(input, input.intent, now(), handoffVer);
 
   function storeDraft(): void {
     drafts.write(view.key, currentDraft());
@@ -109,8 +109,8 @@ export function createGoalEditor({
       confirmation === proof &&
       submission === proof.sent &&
       generation === proof.sent.generation &&
-      !view.readOnly &&
-      !view.wipe &&
+      view.baseVer === proof.draft.baseVer &&
+      !(view.readOnly || view.wipe) &&
       sameDraft(currentDraft(), proof.draft);
     const result = await removeWithProof(proof, applicable);
     if (!result || !applicable()) return;
@@ -174,9 +174,8 @@ export function createGoalEditor({
     }
   }
 
-  function editingText({ action }: GoalIntent = view.intent): boolean {
-    return action === 'create' || action === 'edit';
-  }
+  const editingText = ({ action }: GoalIntent = view.intent) =>
+    action === 'create' || action === 'edit';
 
   function remainingDelay(): number {
     const lastHandoff = lastHandoffByKey.get(view.key);
@@ -199,16 +198,12 @@ export function createGoalEditor({
     void delaySave(remainingDelay() || EDIT_INTERVAL_MS);
   }
 
-  async function checkDraft(): Promise<void> {
-    if (dirty && view.ready) await checkDraftRead(drafts, () => view, update);
-  }
-
   function input(intent: GoalIntent): boolean {
     if (!view.ready || view.readOnly || view.draftChoices || view.wipe) return false;
     if (intent.action === 'close' || intent.action === 'revise') cancelScheduledSave();
     invalidate();
     dirty = true;
-    update({ ...updatedInput, intent });
+    update({ ...updatedInput, intent, draftStamp: { at: now(), intentId: newId() } });
     storeDraft();
     scheduleSave();
     return true;
@@ -356,20 +351,25 @@ export function createGoalEditor({
     }
   }
 
+  function forgetWipedDraft(key: string) {
+    if (view.key !== key || !dirty) return;
+    dirty = false;
+    invalidate();
+    update({ ...afterWipe(view, true, true, ''), busy: Boolean(view.busy) });
+  }
+
   async function resolveWipe(choice: 'keep' | 'discard'): Promise<void> {
     if (!view.wipe || view.busy) return;
     const { ver } = view.wipe;
     const id = formId;
-    const discard = choice === 'discard';
     update({ busy: true });
-    const handled = await handleDraftWipe(drafts, ver, discard, () => formId === id);
+    const handled = await handleDraftWipe(drafts, ver, choice === 'discard', () => formId === id);
     if (formId !== id) return;
-    if (handled) reads.handledWipe(ver);
-    if (handled && discard) {
-      dirty = false;
-      invalidate();
-    }
-    update(afterWipe(view, Boolean(handled), discard, ver));
+    const local = handled && choice === 'discard' ? await drafts.read(view.key) : undefined;
+    if (formId !== id) return;
+    if (handled) reads.invalidate();
+    if (local && !local.failed && !local.value) forgetWipedDraft(view.key);
+    update(afterWipe(view, Boolean(handled), false, ver));
   }
 
   async function leave(choice?: LeaveChoice, measurementDraftKey?: string): Promise<boolean> {
@@ -396,7 +396,8 @@ export function createGoalEditor({
 
   return {
     open,
-    checkDraft,
+    checkDraft: () =>
+      dirty && view.ready ? checkDraftRead(drafts, () => view, update) : Promise.resolve(),
     beginRefresh: () => reads.begin(),
     refresh: (snapshot: ReadSnapshot, latest: () => boolean) => reads.begin()(snapshot, latest),
     close,
@@ -405,13 +406,11 @@ export function createGoalEditor({
     leave,
     resolveDraft,
     resolveWipe,
+    forgetWipedDraft,
     retry: () => save(true),
     async retryDraftRemoval() {
       if (view.wipe) return;
-      if (confirmation) {
-        await removeConfirmed(confirmation);
-        return;
-      }
+      if (confirmation) return removeConfirmed(confirmation);
       const id = formId;
       const result = await drafts.flush();
       if (id === formId) update({ draftMessage: result.ok ? undefined : draftError });

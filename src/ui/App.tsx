@@ -1,3 +1,4 @@
+import type { DraftWipeChoice, DraftWipeView } from '../app/draft-wipe';
 import { linkedKind } from '../app/linked-editor-intent';
 import type { GoalEditor } from '../app/goal-editor';
 import type { WatchKrBlocks } from '../app/kr-blocks';
@@ -8,11 +9,31 @@ import { LinkForm, LinkLists } from './links/LinkForms';
 import { ReferenceChoices, type ReferenceOptions } from './links/ReferencePicker';
 import { GoalForm, kindLabels, type FormProps, type GoalRecords } from './goals/GoalForm';
 import { KrValues } from './goals/KrValues';
+import type { ComponentChildren } from 'preact';
 import {
   QuarterReview,
   quarterReviewTitle,
   type QuarterReviewProps,
 } from './reviews/QuarterReview';
+
+export interface ViewActions {
+  readonly load: () => void;
+  readonly openQuarter: () => void;
+  readonly closeQuarter: () => void;
+  readonly clarifyQuarter: (key: string) => void;
+  readonly open: (key: string) => void;
+  readonly openSource: (source: string) => void;
+  readonly discard: (key: string) => void;
+  readonly openMeasurement: (key: string, krKey: string) => void;
+  readonly openAssistant: ((krRef?: string) => void) | undefined;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
+  readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly answerWipe: (choice: DraftWipeChoice, question: DraftWipeView) => void;
+  readonly retryWipe: () => void;
+  readonly showJournal: () => void;
+  readonly journalBack: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly showGoals: () => void;
+}
 
 interface AppProps {
   readonly editor: GoalEditor;
@@ -24,7 +45,7 @@ interface AppProps {
   readonly openMeasurement: (key: string, krKey: string) => void;
   readonly openAssistant: ((krRef?: string) => void) | undefined;
   readonly assistantUnavailable: boolean;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
+  readonly wipeQuestion?: ComponentChildren;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly refresh: () => void;
@@ -38,6 +59,9 @@ interface AppProps {
   readonly open: (key: string) => void;
   readonly create: (kind: GoalRecord['kind']) => void;
   readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
+  readonly showJournal: () => void;
+  readonly showGoals: () => void;
+  readonly journal: ComponentChildren;
 }
 
 export function App({
@@ -50,7 +74,7 @@ export function App({
   openMeasurement,
   openAssistant,
   assistantUnavailable,
-  resolveWipe,
+  wipeQuestion,
   records,
   links,
   refresh,
@@ -64,7 +88,22 @@ export function App({
   open,
   create,
   back,
+  showJournal,
+  showGoals,
+  journal,
 }: Readonly<AppProps>) {
+  if (journal)
+    return (
+      <main class="page stack" lang="ru">
+        <nav aria-label="Разделы Telos">
+          <button type="button" class="btn-text" onClick={showGoals}>
+            Цели и результаты
+          </button>
+        </nav>
+        {wipeQuestion}
+        {journal}
+      </main>
+    );
   const kind = linkedKind(view.key);
   const restoreOptions = kind === 'initiative' ? links.projects : links.tasks;
   const draftActions = {
@@ -73,7 +112,6 @@ export function App({
     retryDraft: () => void editor.retryDraftRemoval(),
     resolveDraft: (choice: Parameters<GoalEditor['resolveDraft']>[0], target?: string) =>
       void editor.resolveDraft(choice, target),
-    resolveWipe,
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
@@ -125,12 +163,18 @@ export function App({
   );
   return (
     <main class="page stack" lang="ru">
+      <nav aria-label="Разделы Telos">
+        <button type="button" class="btn-text" onClick={showJournal}>
+          Дневник
+        </button>
+      </nav>
       <header class="page-header">
         <h1>Цели и результаты</h1>
         <button type="button" class="btn-text" onClick={refresh}>
           Обновить
         </button>
       </header>
+      {wipeQuestion}
       {!review && message && <p role="status">{message}</p>}
       {!review && assistantUnavailable && <p role="status">Ассистент недоступен.</p>}
       {!review && readOnly && readOnly !== view.message && (
@@ -268,13 +312,11 @@ const leaveLabels = {
 function DraftActions({
   view,
   retryDraft,
-  resolveWipe,
   resolveDraft,
   moveOptions,
   back,
 }: Readonly<Pick<FormProps, 'view' | 'back'>> & {
   readonly retryDraft: () => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
   readonly resolveDraft: (
     choice: Parameters<GoalEditor['resolveDraft']>[0],
     target?: string,
@@ -305,34 +347,6 @@ function DraftActions({
               {leaveLabels[choice]}
             </button>
           ))}
-        </div>
-      )}
-      {wipe && (
-        <div class="callout callout--warning">
-          <p>
-            Все данные удалены на другом устройстве. Черновиков на этом устройстве: {wipe.count}.
-          </p>
-          <div class="row">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('keep');
-              }}
-            >
-              Оставить
-            </button>
-            <button
-              type="button"
-              class="btn-danger"
-              disabled={busy}
-              onClick={() => {
-                resolveWipe('discard');
-              }}
-            >
-              Удалить черновики
-            </button>
-          </div>
         </div>
       )}
       {draftChoices && !wipe && (

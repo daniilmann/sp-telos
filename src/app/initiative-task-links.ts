@@ -32,6 +32,7 @@ import {
 import {
   checkedEditorRead,
   directKrEdit,
+  editorDraft,
   editorSelection,
   isLinkedSource,
   linkedKind,
@@ -232,6 +233,7 @@ export async function prepareDraftTransfer(
   target: unknown,
   at: number,
   current: () => boolean,
+  newId: () => string,
 ): Promise<Partial<EditorView>> {
   const kind = linkedKind(view.key);
   const field = kind && sourceField(kind);
@@ -258,16 +260,13 @@ export async function prepareDraftTransfer(
       draftMessage: destination.readOnlyReason ?? 'Для этого объекта нельзя восстановить черновик.',
     };
   }
-  const expected = {
-    at,
-    baseVer: view.baseVer,
-    fields: { ...view.intent.fields, action: view.intent.action },
-  };
+  const expected = editorDraft(view, view.intent, at);
   if (source.failed || !source.value || !sameDraft(source.value, expected))
     return { draftMessage: draftError };
   const intent = { action: 'create', fields: { ...view.intent.fields, [field]: target } } as const;
+  const draftStamp = { at, intentId: newId() };
   const moved = await drafts.claim(key, {
-    at,
+    ...draftStamp,
     baseVer: absent,
     fields: { ...intent.fields, action: intent.action },
   });
@@ -280,6 +279,7 @@ export async function prepareDraftTransfer(
     key,
     source: target,
     intent,
+    draftStamp,
     status: 'changed',
     message: changed,
     draftMessage: result?.ok ? undefined : failedRemoval,
@@ -343,7 +343,7 @@ export async function resolveEditorDraft({
   }
   if (choice === 'restore-as-new') {
     if (linkedKind(key)) {
-      const moved = await prepareDraftTransfer(facade, drafts, view, target, now(), current);
+      const moved = await prepareDraftTransfer(facade, drafts, view, target, now(), current, newId);
       if (current()) update(moved);
       return;
     }
@@ -370,6 +370,7 @@ export async function resolveEditorDraft({
       ...afterDraftDiscard(),
       key: newKey,
       intent: { ...intent, action: 'create' },
+      draftStamp: { at: now(), intentId: newId() },
       status: 'changed',
       message: changed,
     });

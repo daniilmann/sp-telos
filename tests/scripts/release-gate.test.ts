@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
 import {
@@ -11,6 +12,8 @@ import {
   historicalScenarios,
   quarterReviewFile,
   quarterReviewTitles,
+  reportChanges,
+  type BrowserReport,
   type ScenarioList,
 } from './release-gate-scenarios.fixture';
 
@@ -117,11 +120,12 @@ function mandatoryJobs(job: Job, visited = new Set<string>()): Set<string> {
   return visited;
 }
 
-function checkRequiredStep(job: Job, command: RegExp): void {
+function checkRequiredStep(job: Job, command: RegExp): Step | undefined {
   const step = job.steps?.find((candidate) => command.test(candidate.run ?? ''));
   expect(step, `Missing required command ${command.source}`).toBeDefined();
   expect(step?.['continue-on-error'] ?? false).toBe(false);
   expect([undefined, true, 'success()', '${{ success() }}']).toContain(step?.if);
+  return step;
 }
 
 function checkCandidateCheckout(job: Job): void {
@@ -169,41 +173,42 @@ const {
   published: publishedScenarios,
   firstQuarterCandidate: firstQuarterScenarios,
 } = historicalScenarios;
+const journalSuite = 'journal-entries.spec.ts';
+const liveBrowserScenarios = {
+  ...finalCandidateScenarios,
+  [journalSuite]: [
+    'Create a journal entry and read it on a second client',
+    'Keep a journal reference through archive and backup import',
+    'Recover journal input without assistant access',
+  ],
+};
 
 function validateBrowserReport(
   report: ReturnType<typeof completedBrowserReport>,
   scenarios: ScenarioList | 'live' = browserScenarios,
 ) {
-  const browser = gate.jobs.browser!;
-  checkRequiredStep(browser, stand);
-  const run = browser.steps?.find((step) => stand.test(step.run ?? ''))?.run ?? '';
-  const lines = run.split('\n');
-  const playwright = lines.findIndex((line) => stand.test(line));
-  const workflowValidator = lines
-    .slice(playwright + 1)
-    .join('\n')
-    .trim();
-  expect(playwright).toBeGreaterThanOrEqual(0);
-  expect(workflowValidator, 'The browser job must validate the reported results').not.toBe('');
-  const requiredList = /def required_scenarios:\s*\{[^}]+\}/;
-  expect(workflowValidator).toMatch(requiredList);
-  // Replay supplied lists with the same report predicate used by the live gate.
-  const validator =
-    scenarios === 'live'
-      ? workflowValidator
-      : workflowValidator.replace(
-          requiredList,
-          `def required_scenarios: ${JSON.stringify(scenarios)}`,
-        );
+  const sharedPath = 'scripts/validate-browser-report.jq';
+  if (scenarios === 'live') {
+    const command =
+      /^jq -es -f scripts\/validate-browser-report\.jq "\$PLAYWRIGHT_JSON_OUTPUT_FILE"(?: |$)/m;
+    const releaseStep = checkRequiredStep(gate.jobs.browser!, stand)?.run ?? '';
+    expect(releaseStep.search(command)).toBeGreaterThan(releaseStep.search(stand));
+    expect(runs(workflow('plugin-api-branch-gate.yml').jobs['branch-gate']!, command)).toBe(true);
+  }
 
-  // Playwright can exit successfully with an incomplete selection. Exercise the shell
-  // that consumes its JSON after that exit, without starting the browser stand.
   const directory = mkdtempSync(join(tmpdir(), 'sp-telos-release-report-'));
   try {
-    const reportFile = join(directory, 'stand-report.json');
-    writeFileSync(reportFile, JSON.stringify(report));
-    const result = spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', validator], {
-      env: { PATH: process.env.PATH, PLAYWRIGHT_JSON_OUTPUT_FILE: reportFile },
+    let validatorFile = fileURLToPath(new URL('../../' + sharedPath, import.meta.url));
+    if (scenarios !== 'live') {
+      // Replay the historical list with the same predicate as the live gate.
+      const requiredList = `def required_scenarios: ${JSON.stringify(scenarios)}`;
+      const listPattern = /def required_scenarios:\s*\{[^}]+\}/;
+      validatorFile = join(directory, 'historical-report.jq');
+      writeFileSync(validatorFile, read(sharedPath).replace(listPattern, requiredList));
+    }
+    const result = spawnSync('/bin/bash', ['-c', 'jq -es -f "$1"', 'jq', validatorFile], {
+      env: { PATH: process.env.PATH },
+      input: JSON.stringify(report),
       encoding: 'utf8',
       timeout: 5000,
     });
@@ -237,64 +242,31 @@ it('rejects a twelve-entry report with a repeated scenario and a missing scenari
 });
 
 it.each([
-  {
-    name: 'skipped',
-    expectedStatus: 'skipped',
-    status: 'skipped',
-    results: [{ status: 'skipped' }],
+  ['skipped', 'skipped', 'skipped', [{ status: 'skipped' }]],
+  ['cancelled', 'passed', 'skipped', [{ status: 'interrupted' }]],
+  ['failed', 'passed', 'unexpected', [{ status: 'failed' }]],
+  ['never started', 'passed', 'skipped', []],
+] as const)(
+  'rejects a report with a %s required scenario',
+  (_name, expectedStatus, status, results) => {
+    const report = completedBrowserReport();
+    const spec = report.suites[1]!.specs[0]!;
+    spec.ok = status === 'skipped';
+    spec.tests = [{ expectedStatus, status, results: [...results] }];
+    const result = validateBrowserReport(report);
+    expect(result.status, result.stderr).toBeGreaterThan(0);
   },
-  {
-    name: 'cancelled',
-    expectedStatus: 'passed',
-    status: 'skipped',
-    results: [{ status: 'interrupted' }],
-  },
-  {
-    name: 'failed',
-    expectedStatus: 'passed',
-    status: 'unexpected',
-    results: [{ status: 'failed' }],
-  },
-  { name: 'never started', expectedStatus: 'passed', status: 'skipped', results: [] },
-])('rejects a report with a $name required scenario', ({ expectedStatus, status, results }) => {
-  const report = completedBrowserReport();
-  const spec = report.suites[1]!.specs[0]!;
-  spec.ok = status === 'skipped';
-  spec.tests = [{ expectedStatus, status, results }];
-  const result = validateBrowserReport(report);
-  expect(result.status, result.stderr).toBeGreaterThan(0);
-});
+);
 
 const candidateReport = () => completedBrowserReport(candidateScenarios);
 
 it('accepts the candidate report with all nineteen required browser scenarios passed once', () => {
   const report = candidateReport();
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(19);
-  expect(validateBrowserReport(report).status).toBe(1);
+  expect(validateBrowserReport(report, browserScenarios).status).toBe(1);
   const result = validateBrowserReport(report, candidateScenarios);
   expect(result.status, result.stderr).toBe(0);
 });
-
-const reportChanges = {
-  missing: (specs: BrowserSpecs) => specs.slice(1),
-  extra: (specs: BrowserSpecs) => [...specs, { ...specs[0]!, title: 'Unlisted scenario' }],
-  duplicate: (specs: BrowserSpecs) => [specs[0]!, structuredClone(specs[0]!), ...specs.slice(2)],
-  skipped: (specs: BrowserSpecs) => reviseFirstTest(specs, { expectedStatus: 'skipped' }),
-  retried: (specs: BrowserSpecs) =>
-    reviseFirstTest(specs, { results: [{ status: 'passed', retry: 1 }] }),
-  failed: (specs: BrowserSpecs) => reviseFirstTest(specs, { results: [{ status: 'failed' }] }),
-};
-
-type BrowserReport = ReturnType<typeof completedBrowserReport>;
-type BrowserSpecs = BrowserReport['suites'][number]['specs'];
-
-function reviseFirstTest(
-  specs: BrowserSpecs,
-  patch: Partial<BrowserSpecs[number]['tests'][number]>,
-) {
-  Object.assign(specs[0]!.tests[0]!, patch);
-  return specs;
-}
 
 const changes = Object.keys(reportChanges) as (keyof typeof reportChanges)[];
 function changeReport(
@@ -346,14 +318,11 @@ it('requires all twenty-two browser scenarios for the first quarter review candi
   expect(withoutQuarterClose.status, withoutQuarterClose.stderr).toBe(1);
 });
 
-it('requires all twenty-three browser scenarios to pass on their first attempt at the live gate', () => {
+it('requires all twenty-three browser scenarios in the historical quarter candidate', () => {
   const report = completedBrowserReport(finalCandidateScenarios);
   expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(23);
   const replay = validateBrowserReport(report, finalCandidateScenarios);
   expect(replay.status, replay.stderr).toBe(0);
-
-  const live = validateBrowserReport(report, 'live');
-  expect(live.status, live.stderr).toBe(0);
 });
 
 const quarterReviewChanges = quarterReviewTitles.flatMap((title) =>
@@ -368,6 +337,30 @@ it.each(quarterReviewChanges)('rejects a $change report for $title', ({ change, 
     title,
   );
   const result = validateBrowserReport(report, finalCandidateScenarios);
+  expect(result.status, result.stderr).toBe(1);
+});
+
+it.each(quarterReviewChanges)('rejects a live $change report for $title', ({ change, title }) => {
+  const report = changeReport(
+    completedBrowserReport(liveBrowserScenarios),
+    quarterReviewFile,
+    change,
+    title,
+  );
+  const result = validateBrowserReport(report, 'live');
+  expect(result.status, result.stderr).toBe(1);
+});
+
+it('accepts the live report with all twenty-six required scenarios', () => {
+  const report = completedBrowserReport(liveBrowserScenarios);
+  expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(26);
+  const result = validateBrowserReport(report, 'live');
+  expect(result.status, result.stderr).toBe(0);
+});
+
+it.each(changes)('rejects a live report with a %s journal scenario', (change) => {
+  const report = changeReport(completedBrowserReport(liveBrowserScenarios), journalSuite, change);
+  const result = validateBrowserReport(report, 'live');
   expect(result.status, result.stderr).toBe(1);
 });
 

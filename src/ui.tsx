@@ -5,28 +5,26 @@ import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { requestAssistant, type AssistantHost } from './app/assistant-entry';
 import { goalRecords, recordAt } from './app/commands';
+import type { DraftWipeView } from './app/draft-wipe';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
-import { resolveLinkedReferences, type LinkedReferences } from './app/initiative-task-links';
 import type { WatchKrBlocks } from './app/kr-blocks';
-import { createKrValueEditor, listKrValueDrafts, type KrValueEditor } from './app/kr-values';
+import { createKrValueEditor, type KrValueEditor } from './app/kr-values';
+import { createJournalEditor, type JournalViewState } from './app/journal-editor';
+import { journalReferenceOptions } from './app/journal-model';
 import {
   settleQuarterRoute,
   type QuarterReadOutcome,
   type QuarterRoute,
 } from './app/quarter-review';
 import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
-import { createDraftStore } from './platform/draft-store';
-import {
-  createHostFacade,
-  enumerationTimeout,
-  newId,
-  now,
-  observeEmptyDraftWipe,
-  type EditorFacade,
-  type ReadSnapshot,
-} from './platform/facade';
-import { readCompatibleSnapshot, send } from './platform/iframe-messaging';
-import { App } from './ui/App';
+import type { BaseReferences } from './platform/base-references';
+import { draftWipeFor } from './platform/draft-wipe';
+import { createHostFacade, newId, now, type ReadSnapshot } from './platform/facade';
+import { createJournalHost } from './platform/journal-drafts';
+import { createViewData, emptyLinks, type ViewData } from './ui-data';
+import { App, type ViewActions } from './ui/App';
+import { DraftWipeQuestion } from './ui/DraftWipeQuestion';
+import { JournalView } from './ui/journal/JournalView';
 
 type RefreshHook = PluginHooks.DATA_CHANGED | PluginHooks.PERSISTED_DATA_CHANGED;
 
@@ -36,38 +34,8 @@ function isRefreshHook(hook: string): hook is RefreshHook {
   return refreshHooks.some((name) => name === hook);
 }
 
-interface ViewActions {
-  readonly load: () => void;
-  readonly openQuarter: () => void;
-  readonly closeQuarter: () => void;
-  readonly clarifyQuarter: (key: string) => void;
-  readonly open: (key: string) => void;
-  readonly openSource: (source: string) => void;
-  readonly discard: (key: string) => void;
-  readonly openMeasurement: (key: string, krKey: string) => void;
-  readonly openAssistant: ((krRef?: string) => void) | undefined;
-  readonly watchKrBlocks: WatchKrBlocks | undefined;
-  readonly back: (choice?: Parameters<GoalEditor['leave']>[0]) => void;
-  readonly resolveWipe: (choice: Parameters<GoalEditor['resolveWipe']>[0]) => void;
-}
-
-const emptyLinks: LinkedReferences = {
-  projects: {},
-  tasks: {},
-  tags: {},
-  krs: {},
-  initiatives: {},
-  initiativeRows: [],
-  taskRows: [],
-  live: new Set(),
-};
-
 function View() {
-  const [data, setData] = useState<{
-    snapshot: ReadSnapshot;
-    draftKeys: readonly string[];
-    measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
-  }>();
+  const [data, setData] = useState<ViewData>();
   const [links, setLinks] = useState(emptyLinks);
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
@@ -78,6 +46,13 @@ function View() {
     measurements: KrValueEditor;
   }>();
   const [actions, setActions] = useState<ViewActions>();
+  const [section, setSection] = useState<'goals' | 'journal'>('goals');
+  const [journalModel, setJournalModel] = useState<{
+    editor: ReturnType<typeof createJournalEditor>;
+    view: JournalViewState;
+  }>();
+  const [journalReferences, setJournalReferences] = useState<BaseReferences>({});
+  const [wipeState, setWipeState] = useState<{ view: DraftWipeView; keys: readonly string[] }>();
   const [quarter, setQuarter] = useState<QuarterRoute>({
     screen: 'list',
     selected: null,
@@ -85,51 +60,69 @@ function View() {
 
   useEffect(() => {
     let active = true;
-    let readNumber = 0;
-    let completed = 0;
+    const viewActive = () => active;
     let selection = 0;
-    let displayed = 0;
+    let journalVisible = false;
+    let goToJournal = false;
+    let goToGoals = false;
     let rawCompleted = 0;
     let seenWipe: string | undefined;
     let quarterOpen = false;
     let routeBoundary = 0;
     let returnToQuarter = false;
     let displayedSnapshot: ReadSnapshot | undefined;
-    const stamps = new WeakMap<ReadSnapshot, number>();
-    const drafts = createDraftStore();
-    const host = createHostFacade();
     const assistantHost: typeof PluginAPI &
       AssistantHost & { watchAssistantKrBlocks?: WatchKrBlocks } = PluginAPI;
-    const facade: EditorFacade = {
-      ...host,
-      apply: (plan, onIncomplete) =>
-        send({ cmd: 'apply', plan }, onIncomplete ? { onIncomplete } : undefined),
-      read: (keys) => readWithCompatibility(keys),
+    const journalHost = createJournalHost(PluginAPI);
+    const drafts = journalHost.knownDrafts;
+    const wipe = draftWipeFor(drafts, {
+      observedByView: true,
+      active: viewActive,
+      include: journalHost.includesWipeDraft,
+      protectedKey: (key) => journal.protectsDraft(key),
+      onChange() {
+        if (active) {
+          setWipeState({ view: wipe.view(), keys: wipe.keys() });
+          showJournalEditor();
+        }
+      },
+      onRemoved(key, draft) {
+        if (!active) return;
+        journal.forgetWipedDraft(key, draft);
+        editor.forgetWipedDraft(key);
+        const measurement = measurements.view();
+        if (measurement.draftKey === key) void measurements.open(measurement.key);
+      },
+    });
+
+    const host = createHostFacade();
+    const viewData = createViewData({
+      host,
+      drafts,
+      wipe,
+      active: viewActive,
+      setData: (value) => {
+        displayedSnapshot = value.snapshot;
+        setData(value);
+      },
+      setLinks,
+      setMessage,
+    });
+    const { publish, readWipe } = viewData;
+    const stamps = new WeakMap<ReadSnapshot, number>();
+    const facade = {
+      ...viewData.facade,
+      async read(keys?: readonly string[]) {
+        const pending = viewData.facade.read(keys);
+        const stamp = viewData.readNumber;
+        const snapshot = await pending;
+        stamps.set(snapshot, stamp);
+        return snapshot;
+      },
     };
 
-    async function readWithCompatibility(
-      keys?: readonly string[],
-      observeRaw?: (outcome: QuarterReadOutcome) => void,
-    ): Promise<ReadSnapshot> {
-      const stamp = ++readNumber;
-      const raw = host.read(keys);
-      if (observeRaw) {
-        void raw.then(
-          (snapshot) => {
-            observeRaw({ stamp, kind: 'received', snapshot });
-          },
-          () => {
-            observeRaw({ stamp, kind: 'rejected' });
-          },
-        );
-      }
-      const snapshot = await readCompatibleSnapshot(raw);
-      completed = Math.max(completed, stamp);
-      stamps.set(snapshot, stamp);
-      return snapshot;
-    }
-
-    const isCurrentRead = (snapshot: ReadSnapshot) => active && stamps.get(snapshot) === completed;
+    const isCurrentRead = (snapshot: ReadSnapshot) =>
+      active && stamps.get(snapshot) === viewData.readNumber;
     const editor = createGoalEditor({
       facade,
       drafts,
@@ -143,7 +136,20 @@ function View() {
       onChange: showEditors,
     });
     const measurements = createKrValueEditor({ facade, drafts, now, newId, onChange: showEditors });
+    const journal = createJournalEditor({
+      ...journalHost,
+      facade: { ...journalHost.facade, readWipe },
+      wipeBlocks: (expected) => expected !== viewData.observedWipe || wipe.view().phase !== 'idle',
+      now,
+      newId,
+      onChange: showJournalEditor,
+    });
     showEditors();
+    showJournalEditor();
+
+    function showJournalEditor() {
+      if (active) setJournalModel({ editor: journal, view: journal.view() });
+    }
 
     function showEditors() {
       if (active)
@@ -165,71 +171,70 @@ function View() {
       setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
     }
 
-    async function publish(snapshot: ReadSnapshot, sameRoute = () => true, initial = false) {
-      const stamp = stamps.get(snapshot) ?? 0;
-      const latest = () => active && sameRoute() && stamp >= displayed;
-      const listed = await drafts.list();
-      if (initial && !editor.view().key && !listed.failed && listed.keys.length === 0)
-        await observeEmptyDraftWipe(drafts, snapshot, () => latest() && isCurrentRead(snapshot));
-      const measurementDrafts = await listKrValueDrafts(drafts, listed.keys);
-      if (!latest()) return;
-      displayed = stamp;
-      displayedSnapshot = snapshot;
-      setData({ snapshot, draftKeys: listed.keys, measurementDrafts });
-      setMessage(listed.failed ? 'Не удалось прочитать список черновиков.' : '');
-      void publishReferences(snapshot, listed.keys, latest);
-      return { keys: listed.keys, measurementDrafts };
+    function load(initial = false) {
+      return viewData.load({ editor, measurements, quarterRoute, observeQuarterRead }, initial);
     }
 
-    async function publishReferences(
-      snapshot: ReadSnapshot,
-      draftKeys: readonly string[],
-      latest: () => boolean,
-    ) {
-      try {
-        const references = await host.readBaseReferences();
-        const linked = await resolveLinkedReferences(snapshot, references, draftKeys, (key) =>
-          drafts.read(key),
-        );
-        if (latest()) setLinks(linked);
-      } catch {
-        if (latest()) setMessage('Не удалось прочитать ссылки.');
-      }
-    }
-
-    async function load(initial = false) {
+    function quarterRoute() {
       const fromQuarter = quarterOpen;
       const boundary = routeBoundary;
-      const sameRoute = () => routeBoundary === boundary;
-      try {
-        const key = editor.view().key;
-        const updateOpen = editor.beginRefresh();
-        const updateMeasurements = measurements.beginRefresh();
-        const draftKey = measurements.view().draftKey;
-        const keys = [...(key ? [key] : []), ...(draftKey ? [draftKey] : [])];
-        const result = await readWithCompatibility(keys, observeQuarterRead);
-        const [listed] = await Promise.all([
-          publish(result, fromQuarter ? sameRoute : undefined, initial),
-          updateOpen(result),
-          updateMeasurements(result),
-        ]);
-        if (initial && listed && result.readOnlyReason === enumerationTimeout) void load();
-        const wipe = recordAt(result, WIPE_KEY)?.ver;
-        if (initial && listed?.keys[0] && wipe) {
-          const handled = await drafts.readWipeVersion().catch(() => undefined);
-          if (active && !editor.view().key && wipe !== handled) {
-            const first = listed.keys[0];
-            const measurement = listed.measurementDrafts.find(({ key }) => key === first);
-            await openCard(measurement?.krKey ?? first, measurement?.key);
-          }
-        }
-      } catch {
-        if (active && !fromQuarter && sameRoute()) setMessage('Не удалось прочитать данные.');
-      }
+      return { fromQuarter, sameRoute: () => routeBoundary === boundary };
     }
 
     function refresh() {
-      if (active) void load();
+      if (!active) return;
+      if (journalVisible) {
+        void viewData.refreshJournal(journal, setJournalReferences);
+      } else void load();
+    }
+
+    async function respondToWipe(action: () => Promise<void>) {
+      await readWipe();
+      if (!active) return;
+      await action();
+      if (!viewActive()) return;
+      if (journalVisible) void journal.refreshDrafts();
+      else refresh();
+    }
+
+    function enterJournal() {
+      goToJournal = false;
+      returnToQuarter = false;
+      closeQuarter();
+      journalVisible = true;
+      setSection('journal');
+      refresh();
+    }
+
+    function goalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToJournal = false;
+      measurements.pause();
+      const requested = ++selection;
+      void editor.leave(choice, measurements.view().draftKey).then((left) => {
+        if (!active || selection !== requested) return;
+        if (left) {
+          measurements.close();
+          if (returnToQuarter && !goToJournal) {
+            returnToQuarter = false;
+            openQuarter();
+            return;
+          }
+          returnToQuarter = false;
+        } else if (choice === 'stay') measurements.pause(false);
+        if (left && goToJournal) enterJournal();
+        else if (left || choice === 'stay') refresh();
+      });
+    }
+
+    function journalBack(choice?: Parameters<GoalEditor['leave']>[0]) {
+      if (choice === 'stay') goToGoals = false;
+      void journal.leave(choice).then((left) => {
+        if (!active || !left || !goToGoals) return;
+        goToGoals = false;
+        journalVisible = false;
+        setSection('goals');
+        refresh();
+      });
     }
 
     function openAssistant(krRef?: string) {
@@ -246,7 +251,7 @@ function View() {
     function openQuarter() {
       if (editor.view().key || quarterOpen) return;
       quarterOpen = true;
-      const stamp = (routeBoundary = readNumber);
+      const stamp = (routeBoundary = viewData.readNumber);
       setQuarter((route) => {
         const key = route.screen === 'list' ? route.selected : null;
         return {
@@ -261,7 +266,7 @@ function View() {
     function closeQuarter() {
       if (!quarterOpen) return;
       quarterOpen = false;
-      routeBoundary = readNumber;
+      routeBoundary = viewData.readNumber;
       setQuarter((route) =>
         route.screen === 'quarter'
           ? {
@@ -327,44 +332,37 @@ function View() {
           else if (active) setMessage('Черновик не удалён.');
         });
       },
-      back(choice) {
-        measurements.pause();
-        const requested = ++selection;
-        void editor.leave(choice, measurements.view().draftKey).then((left) => {
-          if (!active || selection !== requested) return;
-          if (left) {
-            measurements.close();
-            if (returnToQuarter) {
-              returnToQuarter = false;
-              openQuarter();
-              return;
-            }
-          } else if (choice === 'stay') measurements.pause(false);
-          if (left || choice === 'stay') refresh();
-        });
+      back: goalBack,
+      showJournal() {
+        if (!editor.view().key) enterJournal();
+        else {
+          goToJournal = true;
+          goalBack();
+        }
       },
-      resolveWipe(choice) {
-        const requested = selection;
-        const { key } = measurements.view();
-        measurements.pause();
-        void editor.resolveWipe(choice).then(async () => {
-          if (!active || selection !== requested) return;
-          if (key && choice === 'discard' && !editor.view().wipe) await measurements.open(key);
-          else measurements.pause(false);
-          refresh();
-        });
+      journalBack,
+      showGoals() {
+        goToGoals = true;
+        journalBack();
+      },
+      answerWipe(choice, question) {
+        void respondToWipe(() => wipe.answer(choice, question));
+      },
+      retryWipe() {
+        void respondToWipe(() => wipe.retry());
       },
     });
     void load(true);
     const draftWatch = setInterval(() => {
-      void editor.checkDraft();
-      void measurements.checkDraft();
+      for (const draftEditor of [editor, measurements]) void draftEditor.checkDraft();
+      if (journalVisible) void journal.checkAccess(journalHost.probeSyncReady);
     }, 500);
     return () => {
       active = false;
       clearInterval(draftWatch);
       measurements.close();
       editor.close();
+      journal.close();
     };
   }, []);
 
@@ -394,12 +392,30 @@ function View() {
       openMeasurement={actions.openMeasurement}
       openAssistant={actions.openAssistant}
       assistantUnavailable={assistantUnavailable}
-      resolveWipe={actions.resolveWipe}
+      wipeQuestion={
+        wipeState && (
+          <DraftWipeQuestion {...wipeState} answer={actions.answerWipe} retry={actions.retryWipe} />
+        )
+      }
       discard={actions.discard}
       create={(kind) => {
         actions.open(`${kind}:${newId()}`);
       }}
       back={actions.back}
+      showJournal={actions.showJournal}
+      showGoals={actions.showGoals}
+      journal={
+        section === 'journal' &&
+        journalModel && (
+          <JournalView
+            editor={journalModel.editor}
+            view={journalModel.view}
+            references={journalReferenceOptions(journalModel.view.snapshot, journalReferences)}
+            refresh={actions.load}
+            leave={actions.journalBack}
+          />
+        )
+      }
     />
   );
 }

@@ -1,8 +1,26 @@
-import type { Draft } from './draft-store';
+import type { Draft, DraftTransactionRunner } from './draft-store';
+import type { WIPE_VERSION_KEY } from './draft-wipe';
 
+export const STORE_NAME = 'drafts';
+export const FLUSH_TIMEOUT_MS = 5000;
 const BYTE_LIMIT = 1024 * 1024;
 const encoder = new TextEncoder();
 type PutGuard = { claim: () => boolean } | { replace: (stored: unknown) => boolean };
+
+export function transact<T>(
+  transaction: IDBTransaction,
+  start: (store: IDBObjectStore) => () => T,
+) {
+  return new Promise<T>((resolve, reject) => {
+    transaction.onabort = () => {
+      reject(transaction.error ?? new Error('Draft transaction aborted'));
+    };
+    const result = start(transaction.objectStore(STORE_NAME));
+    transaction.oncomplete = () => {
+      resolve(result());
+    };
+  });
+}
 
 function draftBytes(value: unknown): number {
   // The other stored value is the wipe version, a string outside the draft budget.
@@ -42,12 +60,10 @@ export function putDraft(
 }
 
 export function claimDraft(
-  connection: Promise<IDBDatabase>,
-  storeName: string,
+  run: DraftTransactionRunner,
   key: string,
   draft: Draft,
   applicable: () => boolean,
-  timeout: number,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let transaction: IDBTransaction | undefined;
@@ -64,26 +80,82 @@ export function claimDraft(
         // A completed transaction cannot be aborted; leave its source intact.
       }
       finish(false);
-    }, timeout);
-    void connection
-      .then((database) => {
-        if (expired || !applicable()) {
-          finish(false);
-          return;
-        }
-        transaction = database.transaction(storeName, 'readwrite');
-        transaction.oncomplete = () => {
-          finish(true);
-        };
-        transaction.onabort = () => {
-          finish(false);
-        };
-        putDraft(transaction, transaction.objectStore(storeName), key, draft, {
-          claim: applicable,
-        });
-      })
-      .catch(() => {
-        finish(false);
+    }, FLUSH_TIMEOUT_MS);
+    void run({ kind: 'claim', key }, (opened) => {
+      transaction = opened;
+      if (expired || !applicable()) {
+        opened.abort();
+        return Promise.resolve(false);
+      }
+      return transact(opened, (store) => {
+        putDraft(opened, store, key, draft, { claim: () => !expired && applicable() });
+        return () => true;
       });
+    }).then(finish, () => {
+      finish(false);
+    });
+  });
+}
+
+export async function markEmptyDraftStore(
+  run: DraftTransactionRunner,
+  key: typeof WIPE_VERSION_KEY,
+  version: string,
+  expected: string | undefined,
+  current: () => boolean,
+): Promise<void> {
+  let transaction: IDBTransaction | undefined;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      try {
+        transaction?.abort();
+      } catch {
+        /* Already completed. */
+      }
+      resolve();
+    }, FLUSH_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([
+      timeout,
+      run({ kind: 'wipe-mark', key }, (tx) => {
+        transaction = tx;
+        if (expired || !current()) {
+          tx.abort();
+          return Promise.resolve();
+        }
+        return markInTransaction(tx, key, version, expected, () => !expired && current());
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function markInTransaction(
+  tx: IDBTransaction,
+  key: string,
+  version: string,
+  expected: string | undefined,
+  current: () => boolean,
+): Promise<void> {
+  return transact(tx, (store) => {
+    const keys = store.getAllKeys();
+    const marker: IDBRequest<unknown> = store.get(key);
+    marker.onsuccess = () => {
+      try {
+        if (!current() || marker.result !== expected || keys.result.some((row) => row !== key))
+          return;
+        store.put(version, key).onsuccess = () => {
+          if (!current()) tx.abort();
+        };
+      } catch {
+        tx.abort();
+      }
+    };
+    return () => undefined;
   });
 }

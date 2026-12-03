@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { gunzipSync } from 'node:zlib';
 import type { Project, Task } from '@super-productivity/plugin-api';
+import { rotateBackup } from './backup-rotation.fixtures';
 import {
   committedWrite,
   deviceId,
@@ -172,7 +173,13 @@ async function checkRevocation(stand: Stand) {
     const polls = await firstPollAfterRotation(author, key, previousId);
     const { file, backup } = await dump(author);
     expect(backupValue(backup, key)).toBe(write.value);
-    await importBackup(author.page, file);
+    await rotateBackup(author, hold.release, {
+      backupFile: file,
+      checkWaiting: async () => {
+        expect(await hold.read()).toMatchObject({ entered: true, released: false, outcome: '' });
+        expect(await deviceId(author.page)).toBe(previousId);
+      },
+    });
     await expect
       .poll(async () => {
         const after = await deviceId(author.page);
@@ -189,7 +196,6 @@ async function checkRevocation(stand: Stand) {
     await expectBytes(author, [write]);
     expect(version({ key, value: (await load(form(author), key))! }).ver).toBe(version(write).ver);
 
-    await hold.release();
     await expect.poll(async () => (await hold.read()).outcome).toBe('complete');
     expect((await hold.read()).deletes).toBe(0);
     expect(await draft(form(author), key)).toMatchObject({ handoffVer: version(write).ver });

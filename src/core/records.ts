@@ -1,6 +1,9 @@
 import type { GoalRecord } from './goals';
 
 import {
+  canonicalJson,
+  MAX_RECORD_BYTES,
+  recordByteLength,
   decodeRecordEnvelope,
   hasOnlyFields,
   isNonBlank,
@@ -25,6 +28,7 @@ export {
 export { decodeAssistantKrRecord } from './assistant-kr-records';
 
 export const KR_VALUE_PREFIX = 'kr-value:';
+export const JOURNAL_ENTRY_PREFIX = 'journal-entry:';
 export const RECORD_PREFIXES = [
   'annual-goal:',
   'objective:',
@@ -32,6 +36,7 @@ export const RECORD_PREFIXES = [
   KR_VALUE_PREFIX,
   'initiative:',
   'task-meta:',
+  JOURNAL_ENTRY_PREFIX,
 ] as const;
 export const WIPE_KEY = 'meta:wipe';
 
@@ -39,7 +44,12 @@ const goalOutcomes = ['achieved', 'completed', 'cancelled'];
 const krOutcomes = ['achieved', 'not-achieved', 'cancelled'];
 
 type GoalKind = GoalRecord['kind'];
-type RecordKind = GoalKind | Initiative['kind'] | TaskMeta['kind'] | KrValue['kind'];
+type RecordKind =
+  | GoalKind
+  | Initiative['kind']
+  | TaskMeta['kind']
+  | KrValue['kind']
+  | 'journal-entry';
 type Tombstone = { readonly deleted: true };
 
 type InitiativeSchedule =
@@ -66,11 +76,21 @@ export interface KrValue {
   readonly value: string;
 }
 
+export type JournalLink = `annual-goal:${string}` | `objective:${string}` | `task:${string}`;
+
+interface JournalEntry {
+  readonly kind: 'journal-entry';
+  readonly createdAt: number;
+  readonly text: string;
+  readonly link?: JournalLink | undefined;
+}
+
 export type RecordInput =
   | GoalRecord
   | Initiative
   | TaskMeta
   | KrValue
+  | JournalEntry
   | Tombstone
   | Record<string, never>;
 
@@ -82,6 +102,8 @@ export type StoredGoalRecord =
 export type StoredRecord =
   | StoredGoalRecord
   | (RecordVersion<typeof MODEL_VERSION> & (Initiative | TaskMeta | KrValue));
+export type StoredJournalEntry = RecordVersion<typeof MODEL_VERSION> & JournalEntry;
+export type DecodedRecord = StoredRecord | StoredJournalEntry;
 
 function kindForKey(key: string): RecordKind | undefined {
   const [kind, id, extra] = key.split(':');
@@ -93,6 +115,7 @@ function kindForKey(key: string): RecordKind | undefined {
     case 'kr-value':
     case 'initiative':
     case 'task-meta':
+    case 'journal-entry':
       return kind;
     default:
       return undefined;
@@ -106,6 +129,14 @@ export function isRecordKeyOfKind(value: unknown, kind: RecordKind): value is st
 export function isBaseKey(value: unknown, kind: 'project' | 'task' | 'tag'): value is string {
   const prefix = `${kind}:`;
   return typeof value === 'string' && value.startsWith(prefix) && value.length > prefix.length;
+}
+
+function isRecordTime(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    !Number.isNaN(new Date(value).getTime())
+  );
 }
 
 function isLifecycleRecord(
@@ -215,11 +246,29 @@ function isKrValue(record: Fields): record is Fields & KrValue {
   );
 }
 
+function isJournalLink(value: unknown): value is JournalLink {
+  return (
+    isRecordKeyOfKind(value, 'annual-goal') ||
+    isRecordKeyOfKind(value, 'objective') ||
+    isBaseKey(value, 'task')
+  );
+}
+
+function isJournalEntry(record: Fields): record is Fields & JournalEntry {
+  return (
+    record.kind === 'journal-entry' &&
+    isRecordTime(record.createdAt) &&
+    isNonBlank(record.text) &&
+    (!('link' in record) || isJournalLink(record.link)) &&
+    hasOnlyFields(record, ['kind', 'createdAt', 'text', 'link'])
+  );
+}
+
 function decodeBody(
   kind: RecordKind | undefined,
   version: RecordVersion<ReadVersion>,
   record: Fields,
-): StoredRecord | undefined {
+): DecodedRecord | undefined {
   if (kind === undefined) return hasOnlyFields(record, []) ? version : undefined;
   if (version.v === 1 && (kind === 'initiative' || kind === 'task-meta' || kind === 'kr-value'))
     return undefined;
@@ -233,17 +282,24 @@ function decodeBody(
   if (kind === 'kr-value') {
     return isKrValue(record) ? { ...version, v: MODEL_VERSION, ...record } : undefined;
   }
+  if (kind === 'journal-entry') {
+    return isJournalEntry(record) ? { ...version, v: MODEL_VERSION, ...record } : undefined;
+  }
   return isGoalRecord(record, kind, version.v) ? { ...version, ...record } : undefined;
 }
 
-export function decodeRecord(key: string, value: string): DecodeResult<StoredRecord> {
+export function decodeRecord(key: string, value: string): DecodeResult<DecodedRecord> {
   if (typeof key !== 'string') return { ok: false, reason: 'invalid' };
   const kind = kindForKey(key);
   if (kind === undefined && key !== WIPE_KEY) return { ok: false, reason: 'invalid' };
-
   const envelope = decodeRecordEnvelope(value, [1, MODEL_VERSION] as const);
   if (!envelope.ok) return envelope;
   const { version, record } = envelope.value;
+  if (kind === 'journal-entry' && version.v !== MODEL_VERSION)
+    return { ok: false, reason: 'unsupported-version' };
   const decoded = decodeBody(kind, version, record);
-  return decoded ? { ok: true, value: decoded } : { ok: false, reason: 'invalid' };
+  if (!decoded) return { ok: false, reason: 'invalid' };
+  if (kind === 'journal-entry' && recordByteLength(canonicalJson(decoded)) > MAX_RECORD_BYTES)
+    return { ok: false, reason: 'size' };
+  return { ok: true, value: decoded };
 }

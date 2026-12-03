@@ -86,3 +86,24 @@ export function completedBrowserReport(scenarios: ScenarioList = original) {
     })),
   };
 }
+
+export type BrowserReport = ReturnType<typeof completedBrowserReport>;
+type BrowserSpecs = BrowserReport['suites'][number]['specs'];
+
+function reviseFirstTest(
+  specs: BrowserSpecs,
+  patch: Partial<BrowserSpecs[number]['tests'][number]>,
+) {
+  Object.assign(specs[0]!.tests[0]!, patch);
+  return specs;
+}
+
+export const reportChanges = {
+  missing: (specs: BrowserSpecs) => specs.slice(1),
+  extra: (specs: BrowserSpecs) => [...specs, { ...specs[0]!, title: 'Unlisted scenario' }],
+  duplicate: (specs: BrowserSpecs) => [specs[0]!, structuredClone(specs[0]!), ...specs.slice(2)],
+  skipped: (specs: BrowserSpecs) => reviseFirstTest(specs, { expectedStatus: 'skipped' }),
+  retried: (specs: BrowserSpecs) =>
+    reviseFirstTest(specs, { results: [{ status: 'passed', retry: 1 }] }),
+  failed: (specs: BrowserSpecs) => reviseFirstTest(specs, { results: [{ status: 'failed' }] }),
+};
