@@ -1,12 +1,15 @@
+import type { JournalProfileBindingV1 } from '@super-productivity/plugin-api';
 import { expect, vi } from 'vitest';
 import { createGoalEditor } from '../../src/app/goal-editor';
 import { applyPlan, buildPlan, EMPTY_STATE } from '../../src/core/plan';
 import type { RecordInput } from '../../src/core/records';
 import { createDraftStore, type Draft } from '../../src/platform/draft-store';
+import { draftWipeFor } from '../../src/platform/draft-wipe';
 import { createHostFacade, inspectRecords } from '../../src/platform/facade';
 import { apply, checkCompatibility } from '../../src/platform/sp-facade';
 import { createFakeDraftDatabase } from './fake-draft-database';
-import { createFakeHost, manualPlan, versionOf } from './fake-facade';
+import { createFakeHost, manualPlan, stubContextualMessageBridge, versionOf } from './fake-facade';
+import { createJournalViewApi } from './journal-view-api';
 
 export const at = Date.UTC(2026, 10, 18, 9, 7);
 const databaseName = 'sp-telos-drafts';
@@ -66,8 +69,49 @@ export function fixture() {
     apply: vi.fn(apply),
   };
   let nextId = 100;
+  let read = facade.read;
   const editor = () =>
-    createGoalEditor({ facade, drafts, now: Date.now, newId: () => uuid(nextId++) });
+    createGoalEditor({
+      facade: { ...facade, read },
+      drafts,
+      now: Date.now,
+      newId: () => uuid(nextId++),
+    });
+  async function useViewWipe() {
+    await drafts.list();
+    const binding = 'goal-editor' as JournalProfileBindingV1;
+    const api = createJournalViewApi(database.factory, () => ({
+      version: 1,
+      state: 'ready',
+      binding,
+      sync: 'ready',
+    }));
+    vi.stubGlobal('PluginAPI', { ...host.api, ...api });
+    host.api.onMessage(async () => (await checkCompatibility()).readOnlyReason ?? null);
+    stubContextualMessageBridge(host, { journalBinding: binding });
+    Object.assign(window, { document: { documentElement: null } });
+    const { createJournalHost } = await import('../../src/platform/journal-drafts');
+    const { createViewData } = await import('../../src/ui-data');
+    const journal = createJournalHost(api);
+    drafts = journal.knownDrafts;
+    const active = () => true;
+    const wipe = draftWipeFor(drafts, {
+      observedByView: true,
+      active,
+      include: journal.includesWipeDraft,
+    });
+    const view = createViewData({
+      host: createHostFacade(),
+      drafts,
+      wipe,
+      active,
+      setData: vi.fn(),
+      setLinks: vi.fn(),
+      setMessage: vi.fn(),
+    });
+    read = view.facade.read;
+    return { readWipe: view.readWipe };
+  }
   function restart() {
     database.restart();
     drafts = createDraftStore(database.factory);
@@ -104,5 +148,5 @@ export function fixture() {
   const polls = host.api.getSyncedDataSaveState;
   const draftStore = () => drafts;
   // prettier-ignore
-  return { host, facade, open, restart, mutation, drain, disk, put, draftStore, polls, lastPlan };
+  return { host, facade, open, restart, mutation, drain, disk, put, draftStore, polls, lastPlan, useViewWipe };
 }

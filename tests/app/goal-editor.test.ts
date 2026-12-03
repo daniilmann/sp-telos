@@ -3,6 +3,7 @@ import type { SaveState } from '@super-productivity/plugin-api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Plan } from '../../src/core/plan';
 import { decodeRecord, splitRecord, WIPE_KEY } from '../../src/core/records';
+import { WIPE_VERSION_KEY } from '../../src/platform/draft-wipe';
 import { apply } from '../../src/platform/sp-facade';
 import { versionOf } from '../fakes/fake-facade';
 import {
@@ -261,23 +262,31 @@ it('allows a new local draft to save after a clean observation of remote wipe', 
   expect(f.lastPlan().writes[0]?.key).toBe(newGoalKey);
 });
 
-it('keeps the first draft on the owner decision route when the wipe marker write fails', async () => {
-  const f = fixture();
-  const wipe = write(WIPE_KEY, {}, 51);
-  f.host.receiveSync(WIPE_KEY, wipe.value);
-  const opened = f.open(newGoalKey);
-  (await f.mutation()).exceedQuota();
-  const form = await opened;
-  expect(await f.draftStore().readWipeVersion()).toBeUndefined();
-  expect(form.input({ action: 'create', fields: { statement: 'Черновик без отметки' } })).toBe(
-    true,
-  );
-  await f.drain();
-  await form.save();
-  expect(form.view().wipe).toEqual({ ver: versionOf(wipe), count: 1 });
-  expect(f.facade.apply).not.toHaveBeenCalled();
-  expect(f.disk(newGoalKey)).toMatchObject({ fields: { statement: 'Черновик без отметки' } });
-});
+it.each(['standalone', 'shared View'] as const)(
+  'keeps the first draft on the owner decision route when the wipe marker write fails (%s)',
+  async (route) => {
+    const f = fixture();
+    const journalWipe = route === 'shared View' ? await f.useViewWipe() : undefined;
+    const wipe = write(WIPE_KEY, {}, 51);
+    const ver = versionOf(wipe);
+    f.host.receiveSync(WIPE_KEY, wipe.value);
+    const opened = f.open(newGoalKey);
+    const marker = await f.mutation();
+    expect(marker.pendingKeys).toEqual([WIPE_VERSION_KEY]);
+    marker.exceedQuota();
+    const form = await opened;
+    expect(await f.draftStore().readWipeVersion()).toBeUndefined();
+    const intent = { action: 'create', fields: { statement: 'Черновик без отметки' } } as const;
+    expect(form.input(intent)).toBe(true);
+    await f.drain();
+    expect(f.disk(newGoalKey)).toMatchObject({ baseVer: 'absent', fields: intent.fields });
+    if (journalWipe) expect(await journalWipe.readWipe()).toBe(ver);
+    await form.save();
+    expect.soft(form.view().wipe).toEqual({ ver, count: 1 });
+    expect.soft(f.facade.apply).not.toHaveBeenCalled();
+    expect(f.disk(newGoalKey)).toMatchObject({ fields: intent.fields });
+  },
+);
 
 it('A committed draft survives a journal write failure', async () => {
   const f = fixture();
