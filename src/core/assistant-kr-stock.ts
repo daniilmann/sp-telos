@@ -7,37 +7,24 @@ import {
   type KrLine,
   type Sha256,
 } from './assistant-kr-format';
-import { readCanonical } from './assistant-kr-journal';
 import {
-  isProtectedKrKey,
-  readProtectedFact,
-  readProtectedOutcome,
-  FACT_PREFIX,
-  OUTCOME_PREFIX,
-} from './assistant-kr-outcome';
+  describeKrStock,
+  isKrStockRecord,
+  isStockKey,
+  type KrStockRecord,
+  type KrStockValue,
+} from './assistant-kr-stock-record';
 import { isUuid } from './record-codec';
-import { decodeRecord, WIPE_KEY } from './records';
+import { WIPE_KEY } from './records';
+
+export { describeKrStock, isStockKey } from './assistant-kr-stock-record';
+export type { KrStockRecord, KrStockValue } from './assistant-kr-stock-record';
 
 export interface KrPosition {
   readonly serverSeq: number;
   readonly opId: string;
   // Digest of the exact authenticated wire operation, supplied by the readback adapter.
   readonly wireDigest: string;
-}
-
-export interface KrStockValue {
-  readonly key: string;
-  // Decoded Telos record and digest of its exact host persistence wrapper.
-  readonly bytes: string;
-  readonly wrapperDigest: string;
-}
-
-export interface KrStockRecord {
-  readonly key: string;
-  readonly ver: string;
-  readonly valueDigest: string;
-  readonly wrapperDigest: string;
-  readonly kind: 'value' | 'tombstone' | 'wipe';
 }
 
 export interface KrSnapshotAnchor {
@@ -92,18 +79,25 @@ export interface KrStockRow {
   readonly removal?: KrRemoval;
 }
 
+type KrConfirmedChange =
+  | { readonly kind: 'put'; readonly record: KrStockRecord }
+  | { readonly kind: 'delete'; readonly key: string };
+
 export type KrConfirmedOperation = KrPosition &
   (
     | { readonly kind: 'initial-import' }
     | {
         readonly kind: 'delta';
         readonly clientId: string;
-        readonly changes: readonly (
-          | { readonly kind: 'put'; readonly record: KrStockRecord }
-          | { readonly kind: 'delete'; readonly key: string }
-        )[];
+        readonly changes: readonly KrConfirmedChange[];
       }
   );
+
+interface KrConfirmedReadback {
+  readonly line: KrLine;
+  readonly head: number;
+  readonly operations: readonly KrConfirmedOperation[];
+}
 
 export interface KrWorkingReference {
   readonly format: 2;
@@ -114,10 +108,6 @@ export interface KrWorkingReference {
   readonly rows: readonly KrStockRow[];
   readonly physical: readonly KrStockRecord[];
   readonly wipe?: KrLocatedRecord;
-}
-
-export function isStockKey(key: string): boolean {
-  return key === WIPE_KEY || isProtectedKrKey(key);
 }
 
 function validPosition(source: KrPosition): boolean {
@@ -143,40 +133,6 @@ function exactLine({ lineId, httpsOrigin, accountId }: KrLine): KrLine {
 
 function byKey(a: { key: string }, b: { key: string }): number {
   return compareCodeUnits(a.key, b.key);
-}
-
-export async function describeKrStock(
-  { key, bytes, wrapperDigest }: KrStockValue,
-  sha256: Sha256,
-): Promise<KrStockRecord | undefined> {
-  if (!isStockKey(key) || !isDigest(wrapperDigest)) return undefined;
-  const marker = decodeRecord(WIPE_KEY, bytes);
-  if (marker.ok && key === WIPE_KEY)
-    return {
-      key,
-      ver: marker.value.ver,
-      kind: 'wipe',
-      valueDigest: await sha256(bytes),
-      wrapperDigest,
-    };
-  if (key === WIPE_KEY) return undefined;
-  const tombstone = decodeRecord('kr:' + key.slice(key.indexOf(':') + 1), bytes);
-  if (tombstone.ok && 'deleted' in tombstone.value && tombstone.value.v === 2) {
-    return {
-      key,
-      ver: tombstone.value.ver,
-      kind: 'tombstone',
-      valueDigest: await sha256(bytes),
-      wrapperDigest,
-    };
-  }
-  let value;
-  if (key.startsWith(FACT_PREFIX)) value = readProtectedFact(key, bytes);
-  else if (key.startsWith(OUTCOME_PREFIX)) value = readProtectedOutcome(key, bytes);
-  else value = readCanonical(key, bytes);
-  return (
-    value && { key, ver: value.ver, kind: 'value', valueDigest: await sha256(bytes), wrapperDigest }
-  );
 }
 
 /** The host supplies the exact source from the officially admitted clean pairing. */
@@ -238,17 +194,16 @@ export async function matchesKrSnapshotAnchor(
   );
 }
 
-async function applyStockDelta(
-  operation: Extract<KrServerOperation, { kind: 'delta' }>,
+function applyStockDelta(
+  operation: Extract<KrConfirmedOperation, { kind: 'delta' }>,
   rows: Map<string, KrStockRow>,
   physical: Map<string, KrStockRecord>,
-  sha256: Sha256,
-): Promise<Extract<KrConfirmedOperation, { kind: 'delta' }> | undefined> {
+): Extract<KrConfirmedOperation, { kind: 'delta' }> | undefined {
   const position = exactPosition(operation);
-  const changes: Extract<KrConfirmedOperation, { kind: 'delta' }>['changes'][number][] = [];
+  const changes: KrConfirmedChange[] = [];
   const touched = new Set<string>();
   for (const change of operation.changes) {
-    const key = change.kind === 'put' ? change.value.key : change.key;
+    const key = change.kind === 'put' ? change.record.key : change.key;
     if (!isStockKey(key) || touched.has(key)) return undefined;
     touched.add(key);
     const previous = rows.get(key);
@@ -262,8 +217,9 @@ async function applyStockDelta(
       changes.push({ kind: 'delete', key });
       continue;
     }
-    const record = await describeKrStock(change.value, sha256);
-    if (!record) return undefined;
+    if (!isKrStockRecord(change.record)) return undefined;
+    const { ver, kind, valueDigest, wrapperDigest } = change.record;
+    const record = { key, ver, kind, valueDigest, wrapperDigest };
     physical.set(key, record);
     changes.push({ kind: 'put', record });
     if (record.kind === 'wipe') {
@@ -319,14 +275,54 @@ export async function readKrWorkingReference(
     source.head !== source.operations.length
   )
     return undefined;
+  const operations: KrConfirmedOperation[] = [];
+  for (let index = 0; index < source.operations.length; index++) {
+    const operation = source.operations[index];
+    if (!operation) return undefined;
+    const position = exactPosition(operation);
+    if (operation.kind === 'initial-import') {
+      // The official clean genesis must be encrypted and have no protected keys.
+      if (!operation.encrypted || operation.values.length) return undefined;
+      operations.push({ ...position, kind: 'initial-import' });
+      continue;
+    }
+    const changes: KrConfirmedChange[] = [];
+    for (const change of operation.changes) {
+      if (change.kind === 'delete') changes.push(change);
+      else {
+        const record = await describeKrStock(change.value, sha256);
+        if (!record) return undefined;
+        changes.push({ kind: 'put', record });
+      }
+    }
+    operations.push({ ...position, kind: 'delta', clientId: operation.clientId, changes });
+  }
+  return replayKrWorkingReference({ ...source, operations }, trustedLine, initial, sha256);
+}
+
+/** Replay effects from an authenticated readback or a trusted archive. */
+export async function replayKrWorkingReference(
+  source: KrConfirmedReadback,
+  trustedLine: KrLine,
+  initial: KrSnapshotAnchor | undefined,
+  sha256: Sha256,
+): Promise<KrWorkingReference | undefined> {
+  if (
+    !isKrLine(trustedLine) ||
+    !sameKrLine(source.line, trustedLine) ||
+    source.head !== source.operations.length
+  )
+    return undefined;
   const line = exactLine(trustedLine);
   const rows = new Map<string, KrStockRow>();
   const physical = new Map<string, KrStockRecord>();
   const seen = new Set<string>();
   const operations: KrConfirmedOperation[] = [];
   let anchored: KrSnapshotAnchor | undefined;
-  for (const operation of source.operations) {
+  for (let index = 0; index < source.operations.length; index++) {
+    const operation = source.operations[index];
     if (
+      !operation ||
       !validPosition(operation) ||
       operation.serverSeq !== operations.length + 1 ||
       seen.has(operation.opId)
@@ -336,24 +332,20 @@ export async function readKrWorkingReference(
     if (operation.kind === 'initial-import') {
       // An official *new* line has no protected keys in its initial full import.
       // Even an empty observed set requires the independently retained commitment.
+      if (operation.serverSeq !== 1 || initial?.format !== 1) return undefined;
+      const genesis = await anchorKrCleanGenesis(line, operation, sha256);
       if (
-        operation.serverSeq !== 1 ||
-        !operation.encrypted ||
-        operation.values.length ||
-        !initial ||
-        !(await matchesKrSnapshotAnchor(initial, line, operation, operation.values, sha256))
+        !genesis ||
+        !sameKrLine(genesis.line, initial.line) ||
+        !sameKrPosition(genesis.source, initial.source) ||
+        genesis.stockDigest !== initial.stockDigest
       )
         return undefined;
-      anchored = {
-        format: 1,
-        line,
-        source: exactPosition(operation),
-        stockDigest: initial.stockDigest,
-      };
+      anchored = genesis;
       operations.push({ ...exactPosition(operation), kind: 'initial-import' });
     } else {
-      if (!operation.clientId) return undefined;
-      const confirmed = await applyStockDelta(operation, rows, physical, sha256);
+      if (typeof operation.clientId !== 'string' || !operation.clientId) return undefined;
+      const confirmed = applyStockDelta(operation, rows, physical);
       if (!confirmed) return undefined;
       operations.push(confirmed);
     }

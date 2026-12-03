@@ -7,14 +7,17 @@ import {
 } from './assistant-kr-format';
 import {
   anchorKrWorkingCut,
-  matchesKrSnapshotAnchor,
+  makeKrSnapshotAnchor,
   readKrWorkingReference,
+  replayKrWorkingReference,
   sameKrPosition,
   sameKrWorkingReference,
+  type KrConfirmedOperation,
   type KrLocatedRecord,
   type KrPosition,
   type KrServerReadback,
   type KrSnapshotAnchor,
+  type KrStockRecord,
   type KrStockValue,
   type KrWorkingReference,
 } from './assistant-kr-stock';
@@ -33,10 +36,13 @@ interface KrSqlIdentity {
   readonly position: KrPosition;
 }
 
-export interface KrRestorationCandidate extends KrSqlIdentity {
+interface KrSqlPrefix extends KrSqlIdentity {
   readonly line: KrLine;
-  // Independently read from the isolated database and any retained operation archives.
   readonly operations: readonly KrPosition[];
+}
+
+export interface KrRestorationCandidate extends KrSqlPrefix {
+  // Independently read from the isolated database and any retained operation archives.
   readonly values: readonly KrStockValue[];
 }
 
@@ -54,19 +60,15 @@ export interface VerifiedKrRestoration {
   readonly lateWipes: readonly KrLocatedRecord[];
 }
 
-function readPrefix(
-  { readback }: KrRestorationTail,
-  head: number,
-  line: KrLine,
-  initial: KrSnapshotAnchor | undefined,
-  sha256: Sha256,
-) {
-  return readKrWorkingReference(
-    { ...readback, head, operations: readback.operations.slice(0, head) },
-    line,
-    initial,
-    sha256,
-  );
+function readPrefix(working: KrWorkingReference, head: number, sha256: Sha256) {
+  return head === working.head
+    ? Promise.resolve(working)
+    : replayKrWorkingReference(
+        { line: working.line, head, operations: working.operations.slice(0, head) },
+        working.line,
+        working.initial,
+        sha256,
+      );
 }
 
 function positionAt(reference: KrWorkingReference, head: number): KrPosition | undefined {
@@ -99,31 +101,23 @@ export async function captureKrRestorationReference(
 ): Promise<KrRestorationReference | undefined> {
   if (!isDigest(sql.sqlDigest)) return undefined;
   const working = await readThroughObservedHead(live, trustedLine, initial, sha256);
-  if (!working || !sameKrPosition(positionAt(working, sql.position.serverSeq), sql.position))
-    return undefined;
+  return working && captureWorkingReference(sql, working, sha256);
+}
+
+async function captureWorkingReference(
+  sql: KrSqlIdentity,
+  working: KrWorkingReference,
+  sha256: Sha256,
+): Promise<KrRestorationReference | undefined> {
+  if (!sameKrPosition(positionAt(working, sql.position.serverSeq), sql.position)) return undefined;
   const observedHead = positionAt(working, working.head);
-  const atCut =
-    working.head === sql.position.serverSeq
-      ? working
-      : await readPrefix(live, sql.position.serverSeq, trustedLine, initial, sha256);
+  const atCut = await readPrefix(working, sql.position.serverSeq, sha256);
   const cut = atCut && (await anchorKrWorkingCut(atCut, sha256));
   return cut && observedHead && { format: 2, sqlDigest: sql.sqlDigest, cut, observedHead, working };
 }
 
 export function digestKrRestorationReference(reference: KrRestorationReference, sha256: Sha256) {
   return sha256(assistantJcs(['planner.assistant-kr.restoration.v2', reference]));
-}
-
-function matchesSqlOperations(
-  candidate: KrRestorationCandidate,
-  working: KrWorkingReference,
-): boolean {
-  return (
-    candidate.operations.length === candidate.position.serverSeq &&
-    candidate.operations.every((position, index) =>
-      sameKrPosition(working.operations[index], position),
-    )
-  );
 }
 
 function lateWipes(working: KrWorkingReference, cut: number): readonly KrLocatedRecord[] {
@@ -146,45 +140,167 @@ export async function verifyKrRestoration(
   sha256: Sha256,
 ): Promise<VerifiedKrRestoration | undefined> {
   try {
-    const { cut, working, observedHead, sqlDigest } = reference;
-    if (
-      reference.format !== 2 ||
-      !isDigest(sqlDigest) ||
-      !isDigest(pointer.referenceDigest) ||
-      candidate.sqlDigest !== sqlDigest ||
-      !sameKrLine(cut.line, working.line) ||
-      !sameKrPosition(cut.source, candidate.position) ||
-      !sameKrPosition(positionAt(working, working.head), observedHead) ||
-      live.observedHead.serverSeq < observedHead.serverSeq ||
-      (await digestKrRestorationReference(reference, sha256)) !== pointer.referenceDigest ||
-      !(await matchesKrSnapshotAnchor(
-        cut,
-        candidate.line,
-        candidate.position,
-        candidate.values,
-        sha256,
-      ))
-    )
-      return undefined;
+    const { working } = reference;
+    const candidateCut = await makeKrSnapshotAnchor(
+      candidate.line,
+      candidate.position,
+      candidate.values,
+      sha256,
+    );
+    if (!candidateCut) return undefined;
     const restored = await readThroughObservedHead(live, working.line, working.initial, sha256);
-    if (!restored || !matchesSqlOperations(candidate, restored)) return undefined;
-    const atCapture =
-      restored.head === observedHead.serverSeq
-        ? restored
-        : await readPrefix(live, observedHead.serverSeq, working.line, working.initial, sha256);
-    if (!atCapture || !sameKrWorkingReference(atCapture, working)) return undefined;
-    const atCut =
-      atCapture.head === cut.source.serverSeq
-        ? atCapture
-        : await readPrefix(live, cut.source.serverSeq, working.line, working.initial, sha256);
-    const replayedCut = atCut && (await anchorKrWorkingCut(atCut, sha256));
-    if (
-      !replayedCut ||
-      !sameKrPosition(replayedCut.source, cut.source) ||
-      replayedCut.stockDigest !== cut.stockDigest
-    )
-      return undefined;
-    return { working: restored, lateWipes: lateWipes(restored, cut.source.serverSeq) };
+    if (!restored || !matchSqlPrefix(candidate, restored)) return undefined;
+    return await verifyWorkingRestoration(
+      pointer,
+      reference,
+      candidate.sqlDigest,
+      candidateCut,
+      restored,
+      sha256,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+async function verifyWorkingRestoration(
+  pointer: KrRestorationPointer,
+  reference: KrRestorationReference,
+  candidateSqlDigest: string,
+  candidateCut: KrSnapshotAnchor,
+  restored: KrWorkingReference,
+  sha256: Sha256,
+): Promise<VerifiedKrRestoration | undefined> {
+  const { cut, working, observedHead, sqlDigest } = reference;
+  if (
+    reference.format !== 2 ||
+    !isDigest(sqlDigest) ||
+    !isDigest(pointer.referenceDigest) ||
+    candidateSqlDigest !== sqlDigest ||
+    cut.format !== candidateCut.format ||
+    !sameKrLine(cut.line, working.line) ||
+    !sameKrLine(cut.line, candidateCut.line) ||
+    !sameKrPosition(cut.source, candidateCut.source) ||
+    candidateCut.stockDigest !== cut.stockDigest ||
+    !sameKrPosition(positionAt(working, working.head), observedHead) ||
+    restored.head < observedHead.serverSeq ||
+    (await digestKrRestorationReference(reference, sha256)) !== pointer.referenceDigest
+  )
+    return undefined;
+  const atCapture = await readPrefix(restored, observedHead.serverSeq, sha256);
+  if (!atCapture || !sameKrWorkingReference(atCapture, working)) return undefined;
+  const atCut = await readPrefix(atCapture, cut.source.serverSeq, sha256);
+  const replayedCut = atCut && (await anchorKrWorkingCut(atCut, sha256));
+  if (
+    !replayedCut ||
+    !sameKrPosition(replayedCut.source, cut.source) ||
+    replayedCut.stockDigest !== cut.stockDigest
+  )
+    return undefined;
+  return { working: restored, lateWipes: lateWipes(restored, cut.source.serverSeq) };
+}
+
+/** Normalized effects from a verified B1 archive and its independently retained head. */
+export interface KrArchivedRestorationTail {
+  readonly line: KrLine;
+  readonly observedHead: KrPosition;
+  readonly operations: readonly KrConfirmedOperation[];
+  readonly physical: readonly KrStockRecord[];
+}
+
+/** Every position independently read from SQL and checked against the exact canonical B1 wire. */
+export type KrArchivedSqlPrefix = KrSqlPrefix;
+
+async function readArchivedHead(
+  archive: KrArchivedRestorationTail,
+  trustedLine: KrLine,
+  initial: KrSnapshotAnchor,
+  sha256: Sha256,
+): Promise<KrWorkingReference | undefined> {
+  const head = archive.observedHead.serverSeq;
+  const working = await replayKrWorkingReference(
+    { ...archive, head },
+    trustedLine,
+    initial,
+    sha256,
+  );
+  if (
+    !working?.initial ||
+    !sameKrPosition(positionAt(working, head), archive.observedHead) ||
+    assistantJcs(working.physical) !== assistantJcs(archive.physical)
+  )
+    return undefined;
+  return working;
+}
+
+export async function captureKrArchivedRestorationReference(
+  sql: KrSqlIdentity,
+  archive: KrArchivedRestorationTail,
+  trustedLine: KrLine,
+  initial: KrSnapshotAnchor,
+  sha256: Sha256,
+): Promise<KrRestorationReference | undefined> {
+  try {
+    if (!isDigest(sql.sqlDigest)) return undefined;
+    const working = await readArchivedHead(archive, trustedLine, initial, sha256);
+    return working && (await captureWorkingReference(sql, working, sha256));
+  } catch {
+    return undefined;
+  }
+}
+
+function matchSqlPrefix(
+  { line, position, operations }: KrSqlPrefix,
+  archived: KrWorkingReference,
+): KrConfirmedOperation[] | undefined {
+  if (
+    !sameKrLine(line, archived.line) ||
+    operations.length !== position.serverSeq ||
+    !sameKrPosition(positionAt(archived, position.serverSeq), position)
+  )
+    return undefined;
+  const matched: KrConfirmedOperation[] = [];
+  for (let index = 0; index < operations.length; index++) {
+    const observed = operations[index];
+    const confirmed = archived.operations[index];
+    if (!observed || !confirmed || !sameKrPosition(confirmed, observed)) return undefined;
+    const { serverSeq, opId, wireDigest } = observed;
+    matched.push({ ...confirmed, serverSeq, opId, wireDigest });
+  }
+  return matched;
+}
+
+/** The returned cut is derived from the matched SQL prefix; working is the verified live path. */
+export async function verifyKrArchivedRestoration(
+  pointer: KrRestorationPointer,
+  reference: KrRestorationReference,
+  sql: KrArchivedSqlPrefix,
+  archive: KrArchivedRestorationTail,
+  trustedLine: KrLine,
+  initial: KrSnapshotAnchor,
+  sha256: Sha256,
+): Promise<(VerifiedKrRestoration & { readonly cut: KrSnapshotAnchor }) | undefined> {
+  try {
+    const restored = await readArchivedHead(archive, trustedLine, initial, sha256);
+    const operations = restored && matchSqlPrefix(sql, restored);
+    if (!restored || !operations) return undefined;
+    const sqlReplay = await replayKrWorkingReference(
+      { line: sql.line, head: sql.position.serverSeq, operations },
+      trustedLine,
+      initial,
+      sha256,
+    );
+    const cut = sqlReplay && (await anchorKrWorkingCut(sqlReplay, sha256));
+    if (!cut) return undefined;
+    const verified = await verifyWorkingRestoration(
+      pointer,
+      reference,
+      sql.sqlDigest,
+      cut,
+      restored,
+      sha256,
+    );
+    return verified && { ...verified, cut };
   } catch {
     return undefined;
   }
