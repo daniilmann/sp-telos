@@ -493,6 +493,11 @@ jobs:
           [[ "$TAG_OID" =~ ^[a-f0-9]{40}$ && "$ZIP_SHA256" =~ ^[a-f0-9]{64}$ ]]
           test -s "$zip"
           printf '%s  %s\n' "$ZIP_SHA256" "$zip" | sha256sum --check -
+          # Telos v0.6.0 must match the archive pin in Super Productivity fork v20.0.0-fork.10.
+          if [[ "$tag" == 'v0.6.0' ]]; then
+            [[ "$ZIP_SHA256" == 'ea821a0196a633a0205118ced114a30eec2c03e6ebca2766035b35bf99595cce' ]] ||
+              fail 'The v0.6.0 ZIP does not match the archive pin in Super Productivity fork v20.0.0-fork.10.'
+          fi
           unzip -tq "$zip"
           unzip -p "$zip" manifest.json | jq -e --arg version "${tag#v}" '
             .id == "sp-telos" and .version == $version' > /dev/null
