@@ -44,8 +44,8 @@ it('routes pushes and manual runs on the weekly planning branch to all three job
   const ref = "github.ref == 'refs/heads/codex/weekly-task-states'";
   expect(branch.on.push.branches).toEqual(['codex/weekly-task-states']);
   expect(branch.on).toHaveProperty('workflow_dispatch');
-  expect(branch.env.FORK_SHA).toBe('d83d0fbb2e62c12b9a004ae3f916c025285e0289');
-  expect(branch.env.PACKAGE_VERSION).toBe('20.0.0-fork.12');
+  expect(branch.env.FORK_SHA).toBe('d597146f42d24da4a7067a6ea8d29b388f43287c');
+  expect(branch.env.PACKAGE_VERSION).toBe('20.0.0-fork.13');
   expect(branch.jobs['package-types']?.if).toBe(ref);
   expect(branch.jobs['fork-web']?.if).toBe(ref);
   expect(branch.jobs['branch-gate']?.if).toBe(`always() && ${ref}`);
