@@ -176,6 +176,14 @@ const {
 const journalSuite = 'journal-entries.spec.ts';
 const liveBrowserScenarios = {
   ...finalCandidateScenarios,
+  'weekly-task-overview.spec.ts': [
+    'shows the week and return date with the right certainty (confirmed)',
+    'shows the week and return date with the right certainty (localEstimate)',
+    'shows the week and return date with the right certainty (crossesWeekBoundary)',
+    'advances the open overview at the cutoff (fresh first read)',
+    'advances the open overview at the cutoff (stale first read)',
+    'advances the open overview at the cutoff (error first read)',
+  ],
   [journalSuite]: [
     'Create a journal entry and read it on a second client',
     'Keep a journal reference through archive and backup import',
@@ -351,9 +359,9 @@ it.each(quarterReviewChanges)('rejects a live $change report for $title', ({ cha
   expect(result.status, result.stderr).toBe(1);
 });
 
-it('accepts the live report with all twenty-six required scenarios', () => {
+it('accepts the live report with all thirty-two required scenarios', () => {
   const report = completedBrowserReport(liveBrowserScenarios);
-  expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(26);
+  expect(report.suites.flatMap(({ specs }) => specs)).toHaveLength(32);
   const result = validateBrowserReport(report, 'live');
   expect(result.status, result.stderr).toBe(0);
 });

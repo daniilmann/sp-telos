@@ -366,7 +366,7 @@ jobs:
           "${compose[@]}" up -d --wait
           export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/stand-report.json"
           rm -f "$PLAYWRIGHT_JSON_OUTPUT_FILE"
-          npm run test:e2e -- --reporter=list,json
+          npm run test:e2e -- -c tests/e2e/playwright.release.config.ts --reporter=list,json
           jq -es -f scripts/validate-browser-report.jq "$PLAYWRIGHT_JSON_OUTPUT_FILE" > /dev/null ||
             { echo 'Each required browser scenario must be reported exactly once and pass on its first attempt.' >&2; exit 1; }
 

@@ -336,7 +336,13 @@ test('Import a full synthetic backup in an isolated profile', async ({ stand }) 
     await expect
       .poll(() => findTask(reader, missing))
       .toMatchObject({ id: missing, title: missingTitle });
-    await openRow(stand, reader, missingTitle);
+    await reopen(stand, reader);
+    const taskLinks = reader.frame.locator('section').filter({
+      has: reader.frame.getByRole('heading', { name: 'Связи задач', exact: true }),
+    });
+    const restoredLink = taskLinks.getByRole('button', { name: missingTitle, exact: true });
+    await expect(restoredLink).toBeVisible();
+    await restoredLink.click();
     await expect(reader.frame.getByText(/Недоступно/)).toHaveCount(0);
     await writeIds(reader, allWrites);
     await restoreBackup(stand, reader, oldSnapshot.file);

@@ -1,5 +1,13 @@
 def required_scenarios:
   {
+    "weekly-task-overview.spec.ts": [
+      "shows the week and return date with the right certainty (confirmed)",
+      "shows the week and return date with the right certainty (localEstimate)",
+      "shows the week and return date with the right certainty (crossesWeekBoundary)",
+      "advances the open overview at the cutoff (fresh first read)",
+      "advances the open overview at the cutoff (stale first read)",
+      "advances the open overview at the cutoff (error first read)"
+    ],
     "goals.spec.ts": [
       "owner creates edits and closes the three records",
       "invalid Objective and KR cannot be saved",
@@ -56,7 +64,9 @@ def passed_once:
     and (.results | type == "array" and length == 1)
     and (.results[0] | .status == "passed" and ((has("retry") | not) or .retry == 0)));
 
-length == 1 and (
+if env.BROWSER_REPORT_MODE == "manifest" and . == null then required_scenarios
+else length == 1 and (
   [.[0].suites[] | scenarios([])] as $scenarios
   | ($scenarios | map(.key) | sort) == required_scenarios
     and all($scenarios[]; passed_once))
+end
