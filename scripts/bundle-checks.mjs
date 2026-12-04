@@ -34,6 +34,8 @@ export const ZIP_FILES = [
   'manifest.json',
   'plugin.js',
   'index.html',
+  'assistant.html',
+  'assistant/ui.js',
   'LICENSE',
   'THIRD_PARTY_NOTICES.txt',
 ];

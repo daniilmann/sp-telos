@@ -1,27 +1,44 @@
+import type { WatchKrBlocks } from '../../app/kr-blocks';
 import { unconfirmed, unconfirmedMessage, type KrValueEditor } from '../../app/kr-values';
+import { KrFactPlacement } from '../../ui/KrFactPlacement';
 
 export function KrValues({
   editor,
   view,
+  openAssistant,
+  watchKrBlocks,
 }: {
   readonly editor: KrValueEditor;
   readonly view: ReturnType<KrValueEditor['view']>;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
+  readonly openAssistant: ((krRef: string) => void) | undefined;
 }) {
   const blocked = Boolean(view.readOnlyReason || view.wipe || view.conflict);
   const retry = view.retry && !blocked;
   const retryInStatus = view.message === unconfirmedMessage && retry;
   return (
     <section class="card stack" aria-labelledby="kr-values-title">
-      <h3 id="kr-values-title">Измерения</h3>
-      {view.measurements.length > 0 && (
-        <ul class="list">
-          {view.measurements.map(({ key, value }) => (
-            <li class="list-item" key={key}>
-              {value}
-            </li>
-          ))}
-        </ul>
-      )}
+      <header class="page-header">
+        <h3 id="kr-values-title">Измерения</h3>
+        {openAssistant && view.live && (
+          <button
+            type="button"
+            onClick={() => {
+              openAssistant(view.key);
+            }}
+          >
+            Ассистент
+          </button>
+        )}
+      </header>
+      <KrFactPlacement
+        key={view.key}
+        krKey={view.key}
+        kind="card"
+        facts={view.measurements}
+        snapshot={view.live ? view.measurementSnapshot : undefined}
+        watch={watchKrBlocks}
+      />
       {view.readOnlyReason && <p class="callout callout--warning">{view.readOnlyReason}</p>}
       {view.conflict && !view.wipe && (
         <p class="callout callout--warning">

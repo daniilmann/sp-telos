@@ -133,7 +133,11 @@ export function createDraftWipe(ports: Ports, onChange?: () => void) {
   return {
     observe(ver: string) {
       const next = isUuid(ver) ? ver : undefined;
-      if (next === observed) return active ?? Promise.resolve();
+      if (next === observed) {
+        if (!active && next && view.phase === 'idle' && snapshot && snapshot.handledVer !== next)
+          return load();
+        return active ?? Promise.resolve();
+      }
       observed = next;
       ++revision;
       if (active) {

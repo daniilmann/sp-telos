@@ -1,5 +1,6 @@
+import type { AssistantKrDisplayProjection } from './assistant-kr-display';
 import type { Kr, Objective } from './goals';
-import { compareKrFacts, readFact, type KrFact } from './kr-measurements';
+import { compareKrFacts, readFact, type DisplayMeasurement, type KrFact } from './kr-measurements';
 import type { PlanState } from './plan';
 import { decodeRecord, KR_VALUE_PREFIX } from './records';
 
@@ -9,25 +10,25 @@ export interface QuarterLabel {
   readonly kind: 'period' | 'reference';
 }
 
-export interface QuarterKeyResult {
+export interface QuarterKeyResult<Fact = DisplayMeasurement> {
   readonly key: string;
   readonly statement: string;
-  readonly facts: readonly KrFact[];
+  readonly facts: readonly Fact[];
 }
 
-export interface QuarterObjective {
+export interface QuarterObjective<Fact = DisplayMeasurement> {
   readonly key: string;
   readonly statement: string;
   readonly quarter: string;
   readonly annualGoalKey: string;
   readonly annualGoalStatement?: string;
-  readonly keyResults: readonly QuarterKeyResult[];
+  readonly keyResults: readonly QuarterKeyResult<Fact>[];
 }
 
-export interface QuarterGroups {
+export interface QuarterGroups<Fact = DisplayMeasurement> {
   readonly labels: readonly QuarterLabel[];
   readonly selectedExists: boolean;
-  readonly objectives: readonly QuarterObjective[];
+  readonly objectives: readonly QuarterObjective<Fact>[];
   readonly hasUnknownLinks: boolean;
   readonly hasDeletedLinks: boolean;
 }
@@ -46,11 +47,11 @@ function append<Row>(groups: Map<string, Row[]>, key: string, row: Row) {
   else groups.set(key, [row]);
 }
 
-function indexRecords(entries: PlanState['entries']) {
+function indexRecords(entries: PlanState['entries'], protection?: AssistantKrDisplayProjection) {
   const goals = new Map<string, string>();
   const objectives = new Map<string, Objective>();
   const keyResults = new Map<string, Kr>();
-  const facts = new Map<string, KrFact[]>();
+  const facts = new Map<string, DisplayMeasurement[]>();
   const deleted = new Set<string>();
   for (const [key, raw] of Object.entries(entries)) {
     if (key.startsWith(KR_VALUE_PREFIX)) {
@@ -67,6 +68,7 @@ function indexRecords(entries: PlanState['entries']) {
     if (record.kind === 'objective') objectives.set(key, record);
     if (record.kind === 'kr') keyResults.set(key, record);
   }
+  for (const fact of protection?.measurements ?? []) append(facts, fact.krKey, fact);
   return { goals, objectives, keyResults, facts, deleted };
 }
 
@@ -77,8 +79,18 @@ function compareSections(a: { statement: string; key: string }, b: typeof a): nu
 export function projectQuarterReview(
   entries: PlanState['entries'],
   selected: string | null,
+): QuarterGroups<KrFact>;
+export function projectQuarterReview(
+  entries: PlanState['entries'],
+  selected: string | null,
+  protection: AssistantKrDisplayProjection | undefined,
+): QuarterGroups;
+export function projectQuarterReview(
+  entries: PlanState['entries'],
+  selected: string | null,
+  protection?: AssistantKrDisplayProjection,
 ): QuarterGroups {
-  const { goals, objectives, keyResults, facts, deleted } = indexRecords(entries);
+  const { goals, objectives, keyResults, facts, deleted } = indexRecords(entries, protection);
   const missingParents = new Set<string>();
   const resultsByObjective = new Map<string, QuarterKeyResult[]>();
   for (const krKey of facts.keys()) {

@@ -1,22 +1,24 @@
 import { createRef } from 'preact';
-import type { QuarterViewModel } from '../../app/quarter-review';
+import type { WatchKrBlocks } from '../../app/kr-blocks';
+import {
+  projectQuarterSnapshot,
+  type QuarterRoute,
+  type QuarterViewModel,
+} from '../../app/quarter-review';
 import type { QuarterLabel } from '../../core/quarter-review';
+import { KrFactPlacement } from '../../ui/KrFactPlacement';
 
 export const quarterReviewTitle = 'Факты КР для закрытия квартала';
 
 export interface QuarterReviewProps {
   readonly model: QuarterViewModel;
+  readonly snapshot: object | undefined;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
   readonly hookFailure: string;
   readonly onSelect: (key: string | null) => void;
   readonly onBack: () => void;
   readonly onClarify: (key: string) => void;
 }
-
-const enteredAt = new Intl.DateTimeFormat('ru-RU', {
-  dateStyle: 'short',
-  timeStyle: 'short',
-  hourCycle: 'h23',
-});
 
 function PeriodChoices({
   labels,
@@ -58,10 +60,14 @@ function ObjectiveFacts({
   item,
   onClarify,
   stale,
+  snapshot,
+  watchKrBlocks,
 }: {
   readonly item: QuarterViewModel['objectives'][number];
   readonly onClarify: (() => void) | undefined;
   readonly stale: boolean;
+  readonly snapshot: QuarterReviewProps['snapshot'];
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
 }) {
   const id = `${item.key}-review-title`;
   return (
@@ -84,20 +90,14 @@ function ObjectiveFacts({
       {item.keyResults.map(({ key, statement, facts, emptyReason }) => (
         <div class="stack" key={key}>
           <h5>{statement}</h5>
-          {facts.length > 0 && (
-            <ul class="list">
-              {facts.map(({ key: factKey, value, at }) => (
-                <li key={factKey}>
-                  <div class="quarter-text">{value}</div>
-                  <time class="text-muted" dateTime={new Date(at).toISOString()}>
-                    Внесено · {enteredAt.format(at)}
-                  </time>
-                </li>
-              ))}
-            </ul>
-          )}
-          {emptyReason === 'partial' && <p>Данных о фактах недостаточно.</p>}
-          {emptyReason === 'absent' && !stale && <p>В текущих данных нет внесённых фактов.</p>}
+          <KrFactPlacement
+            krKey={key}
+            kind="quarter"
+            facts={facts}
+            snapshot={snapshot}
+            watch={watchKrBlocks}
+            emptyReason={stale && emptyReason === 'absent' ? undefined : emptyReason}
+          />
         </div>
       ))}
     </section>
@@ -128,6 +128,8 @@ function ReviewStatus({ model, hookFailure }: Pick<QuarterReviewProps, 'model' |
 
 export function QuarterReview({
   model,
+  snapshot,
+  watchKrBlocks,
   hookFailure,
   onSelect,
   onBack,
@@ -184,9 +186,11 @@ export function QuarterReview({
       )}
       {objectives.map((item) => (
         <ObjectiveFacts
-          key={item.key}
+          key={`${selectedLabel?.key ?? ''}:${item.key}`}
           item={item}
           stale={phase === 'stale'}
+          snapshot={snapshot}
+          watchKrBlocks={watchKrBlocks}
           onClarify={
             selectedLabel?.kind === 'reference' && phase === 'ready'
               ? () => {
@@ -198,4 +202,30 @@ export function QuarterReview({
       ))}
     </section>
   );
+}
+
+export function createQuarterView(
+  route: QuarterRoute,
+  hookFailure: string,
+  update: (select: (route: QuarterRoute) => QuarterRoute) => void,
+  actions: {
+    readonly closeQuarter: () => void;
+    readonly clarifyQuarter: QuarterReviewProps['onClarify'];
+  },
+): Omit<QuarterReviewProps, 'watchKrBlocks'> | undefined {
+  if (route.screen !== 'quarter') return undefined;
+  return {
+    onBack: actions.closeQuarter,
+    onClarify: actions.clarifyQuarter,
+    model: projectQuarterSnapshot(route.read, route.selection.key),
+    snapshot: route.read.kind === 'received' ? route.read : undefined,
+    hookFailure,
+    onSelect(key) {
+      update((current) =>
+        current.screen === 'quarter'
+          ? { ...current, selection: { kind: 'explicit', key } }
+          : current,
+      );
+    },
+  };
 }

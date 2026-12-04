@@ -1,7 +1,7 @@
 import { pendingDraftWipe } from '../platform/draft-wipe';
 import { isBaseKey, WIPE_KEY } from '../core/records';
 import type { PlanState } from '../core/plan';
-import { removeConfirmedDraft, type ReadSnapshot } from '../platform/facade';
+import { observeEmptyDraftWipe, removeConfirmedDraft, type ReadSnapshot } from '../platform/facade';
 import type { Draft, DraftRead, DraftStore } from '../platform/draft-store';
 import { linkedRecordSource, matchesLinkedRecord } from '../platform/linked-record-keys';
 import {
@@ -229,6 +229,7 @@ export function createEditorReads(
   drafts: DraftStore,
   currentForm: () => { readonly id: string; readonly view: EditorView; readonly dirty: boolean },
   apply: (patch: Partial<EditorView>, opened?: Awaited<ReturnType<typeof readEditor>>) => void,
+  isCurrentRead: (snapshot: ReadSnapshot) => boolean = () => true,
 ) {
   let issued = 0;
   let accepted = 0;
@@ -255,9 +256,20 @@ export function createEditorReads(
         };
         if (!snapshot || !current() || number < accepted) return;
         accepted = number;
-        const { source } = currentForm().view;
-        if (opening) {
-          const [local, wipe] = await Promise.all([opening, pendingWipe(drafts, snapshot)]);
+        const { view: beforeRead, dirty: beforeDirty } = currentForm();
+        const { source } = beforeRead;
+        const local = opening && (await opening);
+        const draftFree = local
+          ? !local.failed && local.value === undefined
+          : !beforeDirty && !beforeRead.busy && !beforeRead.draftMessage;
+        if (draftFree && snapshot.entries[WIPE_KEY] !== undefined)
+          await observeEmptyDraftWipe(
+            drafts,
+            snapshot,
+            () => Boolean(current()) && accepted === number && isCurrentRead(snapshot),
+          );
+        if (local) {
+          const wipe = await pendingWipe(drafts, snapshot);
           const opened = await readEditor(snapshot, key, source, local, wipe);
           if (!current() || accepted !== number) return;
           opening = undefined;

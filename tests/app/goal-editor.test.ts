@@ -1,109 +1,40 @@
 import { setTimeout as realDelay } from 'node:timers/promises';
 import type { SaveState } from '@super-productivity/plugin-api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createGoalEditor } from '../../src/app/goal-editor';
-import { applyPlan, buildPlan, EMPTY_STATE, type Plan } from '../../src/core/plan';
-import { decodeRecord, splitRecord, WIPE_KEY, type RecordInput } from '../../src/core/records';
-import { createDraftStore, type Draft } from '../../src/platform/draft-store';
-import { createHostFacade, inspectRecords } from '../../src/platform/facade';
-import { apply, checkCompatibility } from '../../src/platform/sp-facade';
-import { createFakeDraftDatabase } from '../fakes/fake-draft-database';
-import { createFakeHost, manualPlan, versionOf } from '../fakes/fake-facade';
-
-const at = Date.UTC(2026, 10, 18, 9, 7);
-const databaseName = 'sp-telos-drafts';
-const uuid = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const goalKey = `annual-goal:${uuid(1)}`;
-const objectiveKey = `objective:${uuid(2)}`;
-const krKey = `kr:${uuid(3)}`;
-const active = { status: 'active' } as const;
-const goal = { ...active, kind: 'annual-goal', statement: 'Годовая цель' } as const;
-const objectiveFields = { statement: 'Цель квартала', quarter: 'Q4', annualGoalKey: goalKey };
-const krFields = {
-  statement: 'Рабочий результат',
-  baseline: '2',
-  dataSource: 'Журнал',
-  target: '4',
+import type { Plan } from '../../src/core/plan';
+import { decodeRecord, splitRecord, WIPE_KEY } from '../../src/core/records';
+import { WIPE_VERSION_KEY } from '../../src/platform/draft-wipe';
+import { apply } from '../../src/platform/sp-facade';
+import { versionOf } from '../fakes/fake-facade';
+import {
+  at,
+  base,
+  edit,
+  fixture,
+  goalKey,
+  initial,
+  kr,
+  krFields,
+  krKey,
+  newGoalKey,
+  objectiveFields,
   objectiveKey,
-};
-const kr = { ...active, ...krFields, kind: 'kr', history: [] } as const;
-function write(key: string, record: RecordInput, ver: number, base = 'absent') {
-  return buildPlan('manual', [{ key, record, base }], { at, newId: () => uuid(ver) }).writes[0]!;
-}
-const original = write(goalKey, goal, 11);
-const objective = write(objectiveKey, { ...active, ...objectiveFields, kind: 'objective' }, 12);
-const initial = applyPlan(EMPTY_STATE, manualPlan(original, objective, write(krKey, kr, 13)));
-const base = versionOf(original);
-const remote = write(goalKey, { ...goal, statement: 'Чужой ввод' }, 21, base);
-const newGoalKey = `annual-goal:${uuid(4)}`;
+  poll,
+  remote,
+  uuid,
+  write,
+  original,
+  settle,
+  type Intent,
+} from '../fakes/goal-editor-fixture';
 
-type Fields = Readonly<Record<string, string>>;
-type Intent = { readonly action: 'create' | 'edit' | 'close' | 'revise'; readonly fields: Fields };
-
-const edit: Intent = { action: 'edit', fields: { statement: 'Свой ввод — ё' } };
 const latest: Intent = { action: 'edit', fields: { statement: 'Следующий ввод' } };
 const close: Intent = { action: 'close', fields: { outcome: 'achieved', reason: 'Итог проверен' } };
 const revisionReason = 'Новое измерение';
 const revise: Intent = { action: 'revise', fields: { ...krFields, target: '6', revisionReason } };
 const failed = 'Не сохранено на этом устройстве — перезапустите приложение';
 const saved = /Сохранено в \d{2}:\d{2}/;
-const poll = (ms = 1000) => vi.advanceTimersByTimeAsync(ms);
-const settle = () => poll(0);
 
-function fixture() {
-  const database = createFakeDraftDatabase();
-  let drafts = createDraftStore(database.factory);
-  const host = createFakeHost(initial);
-  vi.stubGlobal('PluginAPI', host.api);
-  const facade = {
-    ...createHostFacade(),
-    async read(keys?: readonly string[]) {
-      const { state, readOnlyReason } = await checkCompatibility(keys);
-      return { ...inspectRecords(state), ...(readOnlyReason && { readOnlyReason }) };
-    },
-    apply: vi.fn(apply),
-  };
-  let nextId = 100;
-  const editor = () =>
-    createGoalEditor({ facade, drafts, now: Date.now, newId: () => uuid(nextId++) });
-  function restart() {
-    database.restart();
-    drafts = createDraftStore(database.factory);
-    return editor();
-  }
-  async function mutation() {
-    await settle();
-    const pending = database.mutations.filter(({ finished }) => !finished);
-    expect(pending).toHaveLength(1);
-    return pending[0]!;
-  }
-  async function drain() {
-    await settle();
-    for (const transaction of database.mutations) {
-      if (!transaction.finished) {
-        transaction.succeedRequest();
-        transaction.complete();
-        await settle();
-      }
-    }
-  }
-  async function open(key = goalKey) {
-    const form = editor();
-    await form.open(key);
-    return form;
-  }
-  const disk = (key = goalKey): unknown => database.committedRows(databaseName).get(key);
-  function put(key: string, intent: Intent, baseVer: string): Draft {
-    const value = { at, baseVer, fields: { ...intent.fields, action: intent.action } };
-    drafts.write(key, value);
-    return value;
-  }
-  const lastPlan = () => facade.apply.mock.lastCall![0];
-  const polls = host.api.getSyncedDataSaveState;
-  const draftStore = () => drafts;
-  // prettier-ignore
-  return { host, facade, open, restart, mutation, drain, disk, put, draftStore, polls, lastPlan };
-}
 type Fixture = ReturnType<typeof fixture>;
 
 function body(key: string, raw: string) {
@@ -307,6 +238,53 @@ it.each(['keep', 'discard'] as const)(
     expect((await f.draftStore().read(goalKey)).value === undefined).toBe(choice === 'discard');
     const reopened = await f.open();
     expect(reopened.view().wipe).toBeUndefined();
+  },
+);
+
+it('allows a new local draft to save after a clean observation of remote wipe', async () => {
+  const f = fixture();
+  const wipe = write(WIPE_KEY, {}, 51);
+  f.host.receiveSync(WIPE_KEY, wipe.value);
+  const opened = f.open(newGoalKey);
+  await f.drain();
+  expect((await opened).view().wipe).toBeUndefined();
+  expect(await f.draftStore().readWipeVersion()).toBe(versionOf(wipe));
+  const form = f.restart();
+  await form.open(newGoalKey);
+  expect(form.view().wipe).toBeUndefined();
+  expect(
+    form.input({ action: 'create', fields: { statement: 'Новый черновик после очистки' } }),
+  ).toBe(true);
+  await f.drain();
+  await form.save();
+  expect(form.view().wipe).toBeUndefined();
+  expect(f.facade.apply).toHaveBeenCalledOnce();
+  expect(f.lastPlan().writes[0]?.key).toBe(newGoalKey);
+});
+
+it.each(['standalone', 'shared View'] as const)(
+  'keeps the first draft on the owner decision route when the wipe marker write fails (%s)',
+  async (route) => {
+    const f = fixture();
+    const journalWipe = route === 'shared View' ? await f.useViewWipe() : undefined;
+    const wipe = write(WIPE_KEY, {}, 51);
+    const ver = versionOf(wipe);
+    f.host.receiveSync(WIPE_KEY, wipe.value);
+    const opened = f.open(newGoalKey);
+    const marker = await f.mutation();
+    expect(marker.pendingKeys).toEqual([WIPE_VERSION_KEY]);
+    marker.exceedQuota();
+    const form = await opened;
+    expect(await f.draftStore().readWipeVersion()).toBeUndefined();
+    const intent = { action: 'create', fields: { statement: 'Черновик без отметки' } } as const;
+    expect(form.input(intent)).toBe(true);
+    await f.drain();
+    expect(f.disk(newGoalKey)).toMatchObject({ baseVer: 'absent', fields: intent.fields });
+    if (journalWipe) expect(await journalWipe.readWipe()).toBe(ver);
+    await form.save();
+    expect.soft(form.view().wipe).toEqual({ ver, count: 1 });
+    expect.soft(f.facade.apply).not.toHaveBeenCalled();
+    expect(f.disk(newGoalKey)).toMatchObject({ fields: intent.fields });
   },
 );
 

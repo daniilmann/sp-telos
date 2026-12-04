@@ -62,6 +62,7 @@ beforeEach(() => {
   vi.stubGlobal('window', { addEventListener: vi.fn() });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -231,20 +232,37 @@ it('needs its own receipt to confirm a save and preserves newer draft text', asy
   expect(f.facade.readReceipt).toHaveBeenCalledWith(own);
 
   await tick(2000);
+  const digestReady = createDeferred();
+  const digestGate = createDeferred();
+  const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+  const digestSpy = vi
+    .spyOn(crypto.subtle, 'digest')
+    .mockImplementation(async (algorithm, data) => {
+      const result = await realDigest(algorithm, data);
+      digestReady.resolve();
+      await digestGate.promise;
+      return result;
+    });
   form.input({ text: 'Отправленный вариант' });
   await f.save(form);
   const previous = f.acknowledge(1, Date.now());
   const reply = createDeferred();
+  const receiptStarted = createDeferred();
   const readReceipt = f.facade.readReceipt.getMockImplementation()!;
   f.facade.readReceipt.mockImplementationOnce(async (address) => {
+    receiptStarted.resolve();
     const receipt = await readReceipt(address);
     await reply.promise;
     return receipt;
   });
   await tick(1000);
-  await vi.waitFor(() => {
-    expect(f.facade.readReceipt).toHaveBeenCalledWith(previous);
-  });
+  await digestReady.promise;
+  digestSpy.mockRestore();
+  digestGate.resolve();
+  await tick();
+  await tick(1000);
+  await receiptStarted.promise;
+  expect(f.facade.readReceipt).toHaveBeenCalledWith(previous);
 
   const latest = 'Свежая правка';
   form.input({ text: latest });

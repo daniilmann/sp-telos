@@ -1,3 +1,8 @@
+import { requestAssistant, type AssistantHost } from './app/assistant-entry';
+import type { ReadSnapshot } from './platform/facade';
+import { recordAt } from './app/commands';
+import { WIPE_KEY } from './core/records';
+import { settleQuarterRoute, type QuarterReadOutcome } from './app/quarter-review';
 import { DraftWipeQuestion } from './ui/DraftWipeQuestion';
 import { JournalView } from './ui/journal/JournalView';
 import { journalReferenceOptions } from './app/journal-model';
@@ -210,4 +215,93 @@ export function renderJournal(
       />
     )
   );
+}
+
+export function createQuarterNavigation(options: {
+  active: () => boolean;
+  readNumber: () => number;
+  editorOpen: () => boolean;
+  boundaryExpired: () => boolean;
+  refresh: () => void;
+  setQuarter: (update: (route: QuarterRoute) => QuarterRoute) => void;
+}) {
+  let rawCompleted = 0;
+  let seenWipe: string | undefined;
+  let opened = false;
+  let boundary = 0;
+  return {
+    get opened() {
+      return opened;
+    },
+    get boundary() {
+      return boundary;
+    },
+    observeQuarterRead: (outcome: QuarterReadOutcome) => {
+      if (!options.active() || outcome.stamp <= boundary || outcome.stamp <= rawCompleted) return;
+      rawCompleted = outcome.stamp;
+      const wipe =
+        outcome.kind === 'received' ? recordAt(outcome.snapshot, WIPE_KEY)?.ver : undefined;
+      const replaced = wipe !== undefined && wipe !== seenWipe;
+      if (wipe !== undefined) seenWipe = wipe;
+      if (!opened && !replaced) return;
+      options.setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
+    },
+    openQuarter: () => {
+      if (options.editorOpen() || opened) return;
+      opened = true;
+      const stamp = (boundary = options.readNumber());
+      options.setQuarter((route) => {
+        const key = route.screen === 'list' ? route.selected : null;
+        return {
+          screen: 'quarter',
+          selection: key === null ? { kind: 'pending', key } : { kind: 'explicit', key },
+          read: { kind: 'loading', stamp },
+        };
+      });
+      options.refresh();
+    },
+    closeQuarter: () => {
+      if (!opened) return;
+      opened = false;
+      if (options.boundaryExpired()) options.refresh();
+      boundary = options.readNumber();
+      options.setQuarter((route) =>
+        route.screen === 'quarter'
+          ? {
+              screen: 'list',
+              selected: route.selection.kind === 'explicit' ? route.selection.key : null,
+            }
+          : route,
+      );
+    },
+  };
+}
+
+export function visibleRefresh(refresh: () => void): () => void {
+  return () => {
+    if (document.visibilityState === 'visible') refresh();
+  };
+}
+
+export function openAssistantForSnapshot(
+  host: AssistantHost,
+  snapshot: ReadSnapshot | undefined,
+  krRef: string | undefined,
+  onResult: (opened: boolean) => void,
+): void {
+  const record = snapshot && krRef ? recordAt(snapshot, krRef) : undefined;
+  const availableKrRefs = new Set(
+    krRef && record && 'kind' in record && record.kind === 'kr' ? [krRef] : [],
+  );
+  void requestAssistant(host, krRef, availableKrRefs).then(onResult);
+}
+
+export function bindViewRefreshHooks(
+  refresh: () => void,
+  active: () => boolean,
+  setFailure: (message: string) => void,
+): void {
+  bindRefreshHooks(refresh, () => {
+    if (active()) setFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
+  });
 }

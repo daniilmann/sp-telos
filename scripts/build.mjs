@@ -1,4 +1,4 @@
-// Builds two independent es2020 IIFE bundles and a self-contained index.html into dist/.
+// Builds the plugin, manual iframe and hidden assistant document into dist/.
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -51,13 +51,21 @@ const common = {
 
 const plugin = await build({ ...common, entryPoints: ['src/plugin.ts'] });
 const ui = await build({ ...common, entryPoints: ['src/ui.tsx'] });
+const assistant = await build({ ...common, entryPoints: ['src/app/assistant-drafts.ts'] });
 const pluginJs = plugin.outputFiles[0].text;
 const uiJs = ui.outputFiles[0].text;
+const assistantJs = assistant.outputFiles[0].text;
 
 fail(
-  checkBundleInputs([...Object.keys(plugin.metafile.inputs), ...Object.keys(ui.metafile.inputs)]),
+  checkBundleInputs(
+    [plugin, ui, assistant].flatMap(({ metafile }) => Object.keys(metafile.inputs)),
+  ),
 );
-fail([...checkScriptSyntax('plugin.js', pluginJs), ...checkScriptSyntax('ui.js', uiJs)]);
+fail([
+  ...checkScriptSyntax('plugin.js', pluginJs),
+  ...checkScriptSyntax('ui.js', uiJs),
+  ...checkScriptSyntax('assistant/ui.js', assistantJs),
+]);
 
 const apiTypes = await readFile(
   join(root, 'node_modules/@super-productivity/plugin-api/dist/types.d.ts'),
@@ -65,6 +73,9 @@ const apiTypes = await readFile(
 );
 fail(findUnknownMethods(apiTypes).map((m) => `write method not in Plugin API types: ${m}`));
 fail(findWriteMethods(uiJs).map((m) => `ui.js contains Plugin API write method ${m}`));
+fail(
+  findWriteMethods(assistantJs).map((m) => `assistant/ui.js contains Plugin API write method ${m}`),
+);
 
 const template = await readFile(join(src, 'index.template.html'), 'utf8');
 fail(checkTemplate(template));
@@ -80,9 +91,15 @@ fail(Buffer.byteLength(html) > 1024 * 1024 ? ['index.html is larger than 1 MB'] 
 fail(Buffer.byteLength(pluginJs) > 5 * 1024 * 1024 ? ['plugin.js is larger than 5 MB'] : []);
 
 await rm(out, { recursive: true, force: true });
-await mkdir(out);
+await mkdir(join(out, 'assistant'), { recursive: true });
 await writeFile(join(out, 'plugin.js'), pluginJs);
 await writeFile(join(out, 'index.html'), html);
+await writeFile(
+  join(out, 'assistant.html'),
+  '<!doctype html>\n<html><head><meta charset="utf-8"><title>Telos</title>\n' +
+    '<script defer src="/assistant/ui.js"></script></head><body></body></html>\n',
+);
+await writeFile(join(out, 'assistant', 'ui.js'), assistantJs);
 await writeFile(
   join(out, 'manifest.json'),
   `${JSON.stringify({ ...manifest, version: pkg.version }, null, 2)}\n`,

@@ -3,6 +3,8 @@ import {
   claimDraft,
   FLUSH_TIMEOUT_MS,
   isDraft,
+  observeEmptyWipe,
+  openDatabase,
   matchesExactDraft,
   mutate,
   query,
@@ -71,41 +73,13 @@ export interface DraftStore extends DraftWipeTransactions {
   flush(): Promise<FlushResult>;
   readWipeVersion(): Promise<string | undefined>;
   writeWipeVersion(version: string): void;
+  observeEmptyWipe(version: string, stillCurrent: () => boolean): Promise<void>;
 }
 
 export interface WeeklyDraftStore extends DraftStore {
   claimWeekly(key: string, draft: Draft, replace?: Draft): Promise<boolean>;
   waitForWeeklyRemoval(key: string): Promise<void> | undefined;
   prepareWeeklyRemoval: PrepareWeeklyRemoval;
-}
-
-const DATABASE_NAME = 'sp-telos-drafts';
-
-function openDatabase(factory: Factory | undefined, invalidate: () => void): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = (factory ?? indexedDB).open(DATABASE_NAME, 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore(STORE_NAME);
-    };
-    request.onerror = () => {
-      reject(request.error ?? new Error('Draft database open failed'));
-    };
-    request.onblocked = () => {
-      request.onsuccess = () => {
-        request.result.close();
-      };
-      reject(new Error('Draft database open is blocked'));
-    };
-    request.onsuccess = () => {
-      const database = request.result;
-      database.onclose = invalidate;
-      database.onversionchange = () => {
-        database.close();
-        invalidate();
-      };
-      resolve(database);
-    };
-  });
 }
 
 type Factory = Pick<IDBFactory, 'open'>;
@@ -139,6 +113,7 @@ export function createDraftStore(
 ): WeeklyDraftStore {
   const pending = new Map<string, Pending>();
   const claims = new Set<string>();
+  let writeRevision = 0;
   let connection: Promise<IDBDatabase> | undefined;
   let activeFlush: Promise<FlushResult> | undefined;
   let checkFlush: (() => void) | undefined;
@@ -155,7 +130,7 @@ export function createDraftStore(
 
   function database(): Promise<IDBDatabase> {
     if (connection) return connection;
-    const opening = openDatabase(factory, invalidate);
+    const opening = openDatabase(factory ?? indexedDB, invalidate);
     connection = opening;
     void opening.catch(invalidate);
     return opening;
@@ -210,6 +185,7 @@ export function createDraftStore(
   }
 
   function enqueue(key: string, value: Value, condition?: Condition, weekly?: WeeklyRemoval): void {
+    writeRevision++;
     const previous = pending.get(key);
     if (previous?.condition && !previous.running) previous.condition.outcome.state = 'skipped';
     const intent: Pending = {
@@ -286,6 +262,7 @@ export function createDraftStore(
     replace?: Draft,
   ): Promise<boolean> {
     if (key === WIPE_VERSION_KEY || pending.has(key) || claims.has(key)) return false;
+    writeRevision++;
     claims.add(key);
     try {
       const claimed = await claimDraft(
@@ -424,6 +401,12 @@ export function createDraftStore(
     },
     writeWipeVersion(version) {
       enqueue(WIPE_VERSION_KEY, version);
+    },
+    observeEmptyWipe(version, stillCurrent) {
+      const observed = writeRevision;
+      const current = () =>
+        writeRevision === observed && pending.size === 0 && claims.size === 0 && stillCurrent();
+      return observeEmptyWipe(run, readStored, WIPE_VERSION_KEY, version, current);
     },
   };
 }

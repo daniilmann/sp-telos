@@ -404,6 +404,7 @@ export function createKrValueEditor({ facade, drafts, now, newId, onChange }: De
         ready: card.snapshot !== undefined,
         live: alive,
         measurements: alive ? readMeasurements(card.key, card.snapshot?.entries) : [],
+        measurementSnapshot: card.snapshot,
         ...(card.input && { draftKey: card.input.key }),
         value: card.input?.value ?? '',
         busy: !idle(card),

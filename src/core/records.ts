@@ -1,7 +1,32 @@
 import type { GoalRecord } from './goals';
 
-export const MODEL_VERSION = 2;
-export const MAX_RECORD_BYTES = 256 * 1024;
+import {
+  canonicalJson,
+  MAX_RECORD_BYTES,
+  recordByteLength,
+  decodeRecordEnvelope,
+  hasOnlyFields,
+  isNonBlank,
+  isObject,
+  isUuid,
+  MODEL_VERSION,
+  type DecodeResult,
+  type Fields,
+  type RecordVersion,
+} from './record-codec';
+
+export {
+  canonicalJson,
+  isModelVersion,
+  isObject,
+  isUuid,
+  MAX_RECORD_BYTES,
+  MODEL_VERSION,
+  recordByteLength,
+  splitRecord,
+} from './record-codec';
+export { decodeAssistantKrRecord } from './assistant-kr-records';
+
 export const KR_VALUE_PREFIX = 'kr-value:';
 export const JOURNAL_ENTRY_PREFIX = 'journal-entry:';
 export const RECORD_PREFIXES = [
@@ -15,12 +40,9 @@ export const RECORD_PREFIXES = [
 ] as const;
 export const WIPE_KEY = 'meta:wipe';
 
-const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const goalOutcomes = ['achieved', 'completed', 'cancelled'];
 const krOutcomes = ['achieved', 'not-achieved', 'cancelled'];
-const encoder = new TextEncoder();
 
-type Fields = Record<string, unknown>;
 type GoalKind = GoalRecord['kind'];
 type RecordKind =
   | GoalKind
@@ -74,54 +96,14 @@ export type RecordInput =
 
 type ReadVersion = 1 | typeof MODEL_VERSION;
 
-interface RecordVersion<Version extends ReadVersion = ReadVersion> {
-  readonly v: Version;
-  readonly ver: string;
-  readonly at: number;
-}
-
-export type StoredGoalRecord = RecordVersion | (RecordVersion & (GoalRecord | Tombstone));
+export type StoredGoalRecord =
+  | RecordVersion<ReadVersion>
+  | (RecordVersion<ReadVersion> & (GoalRecord | Tombstone));
 export type StoredRecord =
   | StoredGoalRecord
   | (RecordVersion<typeof MODEL_VERSION> & (Initiative | TaskMeta | KrValue));
 export type StoredJournalEntry = RecordVersion<typeof MODEL_VERSION> & JournalEntry;
 export type DecodedRecord = StoredRecord | StoredJournalEntry;
-type DecodeFailure = 'invalid' | 'size' | 'unsupported-version';
-
-type DecodeResult =
-  | { readonly ok: true; readonly value: DecodedRecord }
-  | { readonly ok: false; readonly reason: DecodeFailure };
-
-export function isUuid(value: unknown): value is string {
-  return typeof value === 'string' && uuid.test(value);
-}
-
-export function isObject(value: unknown): value is Fields {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function isModelVersion(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
-
-export function recordByteLength(value: string): number {
-  return encoder.encode(value).byteLength;
-}
-
-function fitsRecordSize(value: string): boolean {
-  return recordByteLength(value) <= MAX_RECORD_BYTES;
-}
-
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, field: unknown) => {
-    if (!isObject(field)) return field;
-    return Object.fromEntries(
-      Object.keys(field)
-        .sort((first, second) => (first < second ? -1 : Number(first > second)))
-        .map((key) => [key, field[key]]),
-    );
-  });
-}
 
 function kindForKey(key: string): RecordKind | undefined {
   const [kind, id, extra] = key.split(':');
@@ -147,14 +129,6 @@ export function isRecordKeyOfKind(value: unknown, kind: RecordKind): value is st
 export function isBaseKey(value: unknown, kind: 'project' | 'task' | 'tag'): value is string {
   const prefix = `${kind}:`;
   return typeof value === 'string' && value.startsWith(prefix) && value.length > prefix.length;
-}
-
-function hasOnlyFields(record: Fields, allowed: readonly string[]): boolean {
-  return Object.keys(record).every((key) => allowed.includes(key));
-}
-
-function isNonBlank(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function isRecordTime(value: unknown): value is number {
@@ -292,7 +266,7 @@ function isJournalEntry(record: Fields): record is Fields & JournalEntry {
 
 function decodeBody(
   kind: RecordKind | undefined,
-  version: RecordVersion,
+  version: RecordVersion<ReadVersion>,
   record: Fields,
 ): DecodedRecord | undefined {
   if (kind === undefined) return hasOnlyFields(record, []) ? version : undefined;
@@ -314,43 +288,18 @@ function decodeBody(
   return isGoalRecord(record, kind, version.v) ? { ...version, ...record } : undefined;
 }
 
-type VersionFields = { readonly v?: unknown; readonly ver?: unknown; readonly at?: unknown };
-// Distribute the omission so it preserves the active/closed variants of a record.
-type RecordFields<Value> = Value extends object ? Omit<Value, keyof VersionFields> : never;
-
-export function splitRecord<Value extends object>({
-  v,
-  ver,
-  at,
-  ...record
-}: Value & VersionFields) {
-  return { v, ver, at, record: record as RecordFields<Value> };
-}
-
-export function decodeRecord(key: string, value: string): DecodeResult {
-  if (typeof key !== 'string' || typeof value !== 'string') return { ok: false, reason: 'invalid' };
+export function decodeRecord(key: string, value: string): DecodeResult<DecodedRecord> {
+  if (typeof key !== 'string') return { ok: false, reason: 'invalid' };
   const kind = kindForKey(key);
   if (kind === undefined && key !== WIPE_KEY) return { ok: false, reason: 'invalid' };
-  if (!fitsRecordSize(value)) return { ok: false, reason: 'size' };
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (!isObject(parsed)) return { ok: false, reason: 'invalid' };
-  const { v, ver, at, record } = splitRecord(parsed);
-  if (!isModelVersion(v)) return { ok: false, reason: 'invalid' };
-  if (v !== MODEL_VERSION && (v !== 1 || kind === 'journal-entry')) {
+  const envelope = decodeRecordEnvelope(value, [1, MODEL_VERSION] as const);
+  if (!envelope.ok) return envelope;
+  const { version, record } = envelope.value;
+  if (kind === 'journal-entry' && version.v !== MODEL_VERSION)
     return { ok: false, reason: 'unsupported-version' };
-  }
-  if (!isUuid(ver) || !isRecordTime(at)) return { ok: false, reason: 'invalid' };
-
-  const decoded = decodeBody(kind, { v, ver, at }, record);
+  const decoded = decodeBody(kind, version, record);
   if (!decoded) return { ok: false, reason: 'invalid' };
-  if (kind === 'journal-entry' && !fitsRecordSize(canonicalJson(decoded))) {
+  if (kind === 'journal-entry' && recordByteLength(canonicalJson(decoded)) > MAX_RECORD_BYTES)
     return { ok: false, reason: 'size' };
-  }
   return { ok: true, value: decoded };
 }

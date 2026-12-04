@@ -1,27 +1,28 @@
 // Entry of ui.js (iframe).
+import { createQuarterView } from './ui/reviews/QuarterReview';
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { goalRecords, recordAt } from './app/commands';
+import type { AssistantHost } from './app/assistant-entry';
+import { goalRecords } from './app/commands';
 import type { DraftWipeView } from './app/draft-wipe';
 import { createGoalEditor, type GoalEditor } from './app/goal-editor';
+import type { WatchKrBlocks } from './app/kr-blocks';
 import { createKrValueEditor, type KrValueEditor } from './app/kr-values';
 import type { WeeklyTaskOverviewView } from './app/weekly-task-overview';
 import { createJournalEditor, type JournalViewState } from './app/journal-editor';
-import {
-  settleQuarterRoute,
-  type QuarterReadOutcome,
-  type QuarterRoute,
-} from './app/quarter-review';
-import { isRecordKeyOfKind, WIPE_KEY } from './core/records';
-import { newId, now } from './platform/facade';
+import type { QuarterRoute } from './app/quarter-review';
+import { isRecordKeyOfKind } from './core/records';
+import { newId, now, type ReadSnapshot } from './platform/facade';
 import { createIframeFacade } from './platform/iframe-messaging';
 import { createViewData, emptyLinks, type ViewData } from './ui-data';
 import { App } from './ui/App';
 import { useWeeklyTaskState } from './ui/weekly/useWeeklyTaskState';
 import {
-  bindRefreshHooks,
+  bindViewRefreshHooks,
+  createQuarterNavigation,
+  visibleRefresh,
+  openAssistantForSnapshot,
   createWeeklyUi,
-  quarterViewFor,
   renderJournal,
   renderWipe,
   type ViewActions,
@@ -36,13 +37,18 @@ function View() {
   const { statuses: weeklyStatuses, forms, events: weeklyEvents } = useWeeklyTaskState();
   const [message, setMessage] = useState('Загрузка…');
   const [hookFailure, setHookFailure] = useState('');
+  const [assistantUnavailable, setAssistantUnavailable] = useState(false);
   const [model, setModel] = useState<{
     editor: GoalEditor;
     view: ReturnType<GoalEditor['view']>;
     measurements: KrValueEditor;
-    measurementView: ReturnType<KrValueEditor['view']>;
   }>();
-  const [actions, setActions] = useState<ViewActions>();
+  const [actions, setActions] = useState<
+    ViewActions & {
+      openAssistant: ((krRef?: string) => void) | undefined;
+      watchKrBlocks: WatchKrBlocks | undefined;
+    }
+  >();
   const [section, setSection] = useState<'goals' | 'journal'>('goals');
   const [journalModel, setJournalModel] = useState<{
     editor: ReturnType<typeof createJournalEditor>;
@@ -61,11 +67,10 @@ function View() {
     let journalVisible = false;
     let goToJournal = false;
     let goToGoals = false;
-    let rawCompleted = 0;
-    let seenWipe: string | undefined;
-    let quarterOpen = false;
-    let routeBoundary = 0;
     let returnToQuarter = false;
+    let displayedSnapshot: ReadSnapshot | undefined;
+    const assistantHost: typeof PluginAPI &
+      AssistantHost & { watchAssistantKrBlocks?: WatchKrBlocks } = PluginAPI;
     const journalHost = createJournalHost(PluginAPI);
     const drafts = journalHost.knownDrafts;
     const wipe = draftWipeFor(drafts, {
@@ -93,17 +98,35 @@ function View() {
       drafts,
       wipe,
       active: viewActive,
-      setData,
+      setData: (value) => {
+        displayedSnapshot = value.snapshot;
+        setData(value);
+      },
       setLinks,
       setMessage,
     });
-    const { facade, publish, readWipe } = viewData;
+    const { publish, readWipe } = viewData;
+    const stamps = new WeakMap<ReadSnapshot, number>();
+    const facade = {
+      ...viewData.facade,
+      async read(keys?: readonly string[]) {
+        const pending = viewData.facade.read(keys);
+        const stamp = viewData.readNumber;
+        const snapshot = await pending;
+        stamps.set(snapshot, stamp);
+        return snapshot;
+      },
+    };
+
+    const isCurrentRead = (snapshot: ReadSnapshot) =>
+      active && stamps.get(snapshot) === viewData.readNumber;
     const editor = createGoalEditor({
       facade,
       drafts,
       now,
       newId,
       readForStatus: host.read,
+      isCurrentRead,
       onRead(snapshot) {
         void publish(snapshot);
       },
@@ -146,26 +169,25 @@ function View() {
         weeklyEvents.clearStatuses();
       }
       editorOpen = Boolean(view.key);
-      setModel({ editor, view, measurements, measurementView: measurements.view() });
+      setModel({ editor, view, measurements });
     }
-    function observeQuarterRead(outcome: QuarterReadOutcome) {
-      if (!active || outcome.stamp <= routeBoundary || outcome.stamp <= rawCompleted) return;
-      rawCompleted = outcome.stamp;
-      const wipe =
-        outcome.kind === 'received' ? recordAt(outcome.snapshot, WIPE_KEY)?.ver : undefined;
-      const replaced = wipe !== undefined && wipe !== seenWipe;
-      if (wipe !== undefined) seenWipe = wipe;
-      if (!quarterOpen && !replaced) return;
-      setQuarter((route) => settleQuarterRoute(route, outcome, replaced));
-    }
+    const quarterNavigation = createQuarterNavigation({
+      active: viewActive,
+      readNumber: () => viewData.readNumber,
+      editorOpen: () => Boolean(editor.view().key),
+      boundaryExpired: () => weeklyUi.boundaryExpired(),
+      refresh,
+      setQuarter,
+    });
+    const { observeQuarterRead, openQuarter, closeQuarter } = quarterNavigation;
     function load(initial = false) {
       return viewData.load(
         {
           editor,
           measurements,
           observeQuarterRead,
-          quarterOpen: () => quarterOpen,
-          routeBoundary: () => routeBoundary,
+          quarterOpen: () => quarterNavigation.opened,
+          routeBoundary: () => quarterNavigation.boundary,
           setReadListLinks: (read) => {
             weeklyUi.setReadListLinks(read);
           },
@@ -227,52 +249,33 @@ function View() {
         refresh();
       });
     }
-    function refreshVisible() {
-      if (document.visibilityState === 'visible') refresh();
-    }
-    function openQuarter() {
-      if (editor.view().key || quarterOpen) return;
-      quarterOpen = true;
-      const stamp = (routeBoundary = viewData.readNumber);
-      setQuarter((route) => {
-        const key = route.screen === 'list' ? route.selected : null;
-        return {
-          screen: 'quarter',
-          selection: key === null ? { kind: 'pending', key } : { kind: 'explicit', key },
-          read: { kind: 'loading', stamp },
-        };
+    const refreshVisible = visibleRefresh(refresh);
+
+    function openAssistant(krRef?: string) {
+      setAssistantUnavailable(false);
+      openAssistantForSnapshot(assistantHost, displayedSnapshot, krRef, (opened) => {
+        if (active) setAssistantUnavailable(!opened);
       });
-      refresh();
     }
-    function closeQuarter() {
-      if (!quarterOpen) return;
-      quarterOpen = false;
-      if (weeklyUi.boundaryExpired()) refresh();
-      routeBoundary = viewData.readNumber;
-      setQuarter((route) =>
-        route.screen === 'quarter'
-          ? {
-              screen: 'list',
-              selected: route.selection.kind === 'explicit' ? route.selection.key : null,
-            }
-          : route,
-      );
-    }
+
     async function openCard(key: string, draftKey?: string, clarify = false) {
-      returnToQuarter = clarify && quarterOpen;
+      returnToQuarter = clarify && quarterNavigation.opened;
       closeQuarter();
       const requested = ++selection;
       await editor.open(key);
       if (!active || requested !== selection || editor.view().key !== key) return;
       if (isRecordKeyOfKind(key, 'kr')) await measurements.open(key, draftKey);
     }
-    bindRefreshHooks(refresh, () => {
-      if (active)
-        setHookFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
-    });
+    bindViewRefreshHooks(refresh, viewActive, setHookFailure);
     setActions({
       load: refresh,
       ...weeklyUi.actions,
+      openAssistant: typeof assistantHost.openAssistant === 'function' ? openAssistant : undefined,
+      watchKrBlocks:
+        'watchAssistantKrBlocks' in assistantHost &&
+        typeof assistantHost.watchAssistantKrBlocks === 'function'
+          ? assistantHost.watchAssistantKrBlocks.bind(assistantHost)
+          : undefined,
       openQuarter,
       closeQuarter,
       clarifyQuarter(key) {
@@ -351,15 +354,17 @@ function View() {
     };
   }, [weeklyEvents]);
   if (!model || !actions) return <p role="status">{message}</p>;
-  const { editor, view, measurements, measurementView } = model;
-  const open = actions.open;
-  const quarterView = quarterViewFor(quarter, view.key, hookFailure, setQuarter, actions);
+  const { editor, view, measurements } = model;
+  const quarterView = view.key
+    ? undefined
+    : createQuarterView(quarter, hookFailure, setQuarter, actions);
   return (
     <App
       editor={editor}
       view={view}
       measurements={measurements}
-      measurementView={measurementView}
+      measurementView={measurements.view()}
+      watchKrBlocks={actions.watchKrBlocks}
       records={data ? goalRecords(data.snapshot) : {}}
       links={links}
       weekly={weekly}
@@ -373,17 +378,19 @@ function View() {
       measurementDrafts={data?.measurementDrafts ?? []}
       readOnly={data?.snapshot.readOnlyReason}
       message={message || hookFailure}
-      open={open}
+      open={actions.open}
       refresh={actions.load}
       openTask={actions.openTask}
       quarter={quarterView}
       openQuarter={actions.openQuarter}
       openSource={actions.openSource}
       openMeasurement={actions.openMeasurement}
+      openAssistant={actions.openAssistant}
+      assistantUnavailable={assistantUnavailable}
       wipeQuestion={renderWipe(wipeState, actions)}
       discard={actions.discard}
       create={(kind) => {
-        open(`${kind}:${newId()}`);
+        actions.open(`${kind}:${newId()}`);
       }}
       back={actions.back}
       showJournal={actions.showJournal}

@@ -2,7 +2,7 @@ name: Plugin API branch gate
 
 on:
   push:
-    branches: [codex/manual-journal]
+    branches: [codex/weekly-task-states]
   workflow_dispatch:
 
 permissions:
@@ -13,15 +13,15 @@ defaults:
     shell: bash
 
 env:
-  FORK_SHA: 0763cda1de727c2f22040e4b74fe39024ce0c8fc
+  FORK_SHA: d83d0fbb2e62c12b9a004ae3f916c025285e0289
   PACKAGE_NAME: '@super-productivity/plugin-api'
-  PACKAGE_VERSION: 20.0.0-fork.7
+  PACKAGE_VERSION: 20.0.0-fork.12
   HUSKY: '0'
 
 jobs:
   package-types:
     name: Package pinned fork types
-    if: &branch-ref github.ref == 'refs/heads/codex/manual-journal'
+    if: &branch-ref github.ref == 'refs/heads/codex/weekly-task-states'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -100,11 +100,14 @@ jobs:
           tar -xOf "$archive" package/package.json |
             jq -e --arg name "$PACKAGE_NAME" --arg version "$PACKAGE_VERSION" \
               '.name == $name and .version == $version and .types == "dist/index.d.ts"'
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts dist/assistant-kr-blocks.d.ts dist/weekly-task-types.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/packed-plugin-api.d.ts"
             test -s "$RUNNER_TEMP/packed-plugin-api.d.ts"
           done
           tar -xOf "$archive" package/dist/types.d.ts | grep -E '^[[:space:]]+getSyncedDataSaveState\('
+          tar -xOf "$archive" package/dist/weekly-task-types.d.ts | grep -E '^[[:space:]]+applyWeeklyTaskSave:'
+          tar -xOf "$archive" package/dist/weekly-task-types.d.ts | grep -F 'onWeeklyMessage?(handler: WeeklyMessageHandler)'
+          tar -xOf "$archive" package/dist/types.d.ts | grep -F 'onMessage?(handler: JournalMessageHandlerV1)'
 
           digest="$(sha256sum "$archive" | cut -d' ' -f1)"
           sri="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
@@ -181,7 +184,7 @@ jobs:
   branch-gate:
     name: Branch Plugin API checks
     needs: [package-types, fork-web]
-    if: always() && github.ref == 'refs/heads/codex/manual-journal'
+    if: always() && github.ref == 'refs/heads/codex/weekly-task-states'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -277,11 +280,14 @@ jobs:
 
           verify_digest "$FORK_SHA" "$archive" || { echo 'The downloaded archive failed source or digest verification.' >&2; exit 1; }
           verify_identity "$archive"
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts dist/assistant-kr-blocks.d.ts dist/weekly-task-types.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/verified-plugin-api.d.ts"
             test -s "$RUNNER_TEMP/verified-plugin-api.d.ts"
           done
           tar -xOf "$archive" package/dist/types.d.ts | grep -E '^[[:space:]]+getSyncedDataSaveState\('
+          tar -xOf "$archive" package/dist/weekly-task-types.d.ts | grep -E '^[[:space:]]+applyWeeklyTaskSave:'
+          tar -xOf "$archive" package/dist/weekly-task-types.d.ts | grep -F 'onWeeklyMessage?(handler: WeeklyMessageHandler)'
+          tar -xOf "$archive" package/dist/types.d.ts | grep -F 'onMessage?(handler: JournalMessageHandlerV1)'
 
           wrong_sha=0000000000000000000000000000000000000000
           require_rejection 'a mismatched fork SHA' verify_digest "$wrong_sha" "$archive"
@@ -355,7 +361,7 @@ jobs:
           installed="$PWD/node_modules/$PACKAGE_NAME"
           jq -e --arg name "$PACKAGE_NAME" --arg version "$PACKAGE_VERSION" \
             '.name == $name and .version == $version' "$installed/package.json"
-          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts; do
+          for declaration in global.d.ts dist/global.d.ts dist/index.d.ts dist/types.d.ts dist/journal-profile.d.ts dist/assistant-kr-blocks.d.ts dist/weekly-task-types.d.ts; do
             tar -xOf "$archive" "package/$declaration" > "$RUNNER_TEMP/installed-plugin-api.d.ts"
             cmp "$RUNNER_TEMP/installed-plugin-api.d.ts" "$installed/$declaration"
           done
@@ -379,6 +385,28 @@ jobs:
           type Assert<T extends true> = T;
           export type JournalContract = Assert<Actual extends Expected ? Expected extends Actual ? true : false : false>;
           TS
+          cat > "$probe_dir/assistant.ts" <<'TS'
+          /// <reference types="@super-productivity/plugin-api/global" />
+          type Watch = (list: {
+            krKey: string;
+            kind: 'card' | 'quarter';
+            manual: readonly { key: string; at: number }[];
+          }, receive: (layout: {
+            state: 'checking' | 'incomplete' | 'ready';
+            rows: readonly { id: string; before: number; height: number }[];
+            journal?: { id: string; height: number };
+          }) => void) => {
+            update: (manual: readonly { key: string; at: number }[]) => void;
+            close: () => void;
+          };
+          type Assert<T extends true> = T;
+          type Actual = typeof PluginAPI;
+          type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends
+            (<T>() => T extends B ? 1 : 2) ? true : false;
+          export type AssistantContract = Assert<Equal<Actual['watchAssistantKrBlocks'], Watch | undefined>>;
+          export type NoLegacyExchange = Assert<'assistantExchange' extends keyof Actual ? false : true>;
+          export type NoLegacyFact = Assert<'assistantKrFact' extends keyof Actual ? false : true>;
+          TS
           npm run typecheck
           trace="$RUNNER_TEMP/plugin-api-tsc-resolution.txt"
           npm exec -- tsc --noEmit --traceResolution --listFiles > "$trace" || { cat "$trace"; exit 1; }
@@ -386,6 +414,8 @@ jobs:
             grep -F "Type reference directive '@super-productivity/plugin-api/global' was successfully resolved to '$installed/global.d.ts'" "$trace" &&
             grep -Fx "$installed/dist/types.d.ts" "$trace" &&
             grep -Fx "$installed/dist/journal-profile.d.ts" "$trace" &&
+            grep -Fx "$installed/dist/assistant-kr-blocks.d.ts" "$trace" &&
+            grep -Fx "$probe_dir/assistant.ts" "$trace" &&
             grep -Fx "$probe_dir/journal.ts" "$trace" &&
             grep -E '^[[:space:]]+getSyncedDataSaveState\(' "$installed/dist/types.d.ts"
           } | tee -a "$GITHUB_STEP_SUMMARY"

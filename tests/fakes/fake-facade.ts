@@ -52,6 +52,7 @@ export function createFakeFacade(initial: PlanState = EMPTY_STATE, startAt = 0):
 
 type Ready = Parameters<NonNullable<typeof PluginAPI.onReady>>[0];
 type OnMessage = Parameters<NonNullable<typeof PluginAPI.onMessage>>[0];
+type OnWeeklyMessage = Parameters<NonNullable<typeof PluginAPI.onWeeklyMessage>>[0];
 type SaveState = Awaited<ReturnType<typeof PluginAPI.getSyncedDataSaveState>>;
 
 export function createDeferred() {
@@ -176,9 +177,15 @@ export function createFakeHost(initial: PlanState = EMPTY_STATE) {
 
   let ready: Ready | undefined;
   let handler: OnMessage | undefined;
-  const deliver = vi.fn((message: unknown, ...context: [Parameters<OnMessage>[1]?]) => {
+  let weeklyHandler: OnWeeklyMessage | undefined;
+  const deliver = vi.fn((...args: Parameters<OnMessage>) => {
     if (!handler) return Promise.reject(new Error('No plugin message handler registered.'));
-    return Promise.resolve(handler(message, ...context));
+    return Promise.resolve(handler(...args));
+  });
+  const deliverWeekly = vi.fn((...args: Parameters<OnWeeklyMessage>) => {
+    if (!weeklyHandler)
+      return Promise.reject(new Error('No weekly plugin message handler registered.'));
+    return Promise.resolve(weeklyHandler(...args));
   });
 
   const api = {
@@ -187,6 +194,9 @@ export function createFakeHost(initial: PlanState = EMPTY_STATE) {
     }),
     onMessage: vi.fn((callback: OnMessage) => {
       handler = callback;
+    }),
+    onWeeklyMessage: vi.fn((callback: OnWeeklyMessage) => {
+      weeklyHandler = callback;
     }),
     registerMenuEntry: vi.fn<typeof PluginAPI.registerMenuEntry>(),
     showIndexHtmlAsView: vi.fn<typeof PluginAPI.showIndexHtmlAsView>(),
@@ -215,6 +225,7 @@ export function createFakeHost(initial: PlanState = EMPTY_STATE) {
   return {
     api,
     deliver,
+    deliverWeekly,
     beforeHandoff,
     commits,
     ready: async () => ready?.(),

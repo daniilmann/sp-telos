@@ -1,5 +1,6 @@
 import { linkedKind } from '../app/linked-editor-intent';
 import type { GoalEditor } from '../app/goal-editor';
+import type { WatchKrBlocks } from '../app/kr-blocks';
 import type { KrValueEditor, listKrValueDrafts } from '../app/kr-values';
 import type { GoalRecord } from '../core/goals';
 import type { LinkedReferences } from '../app/initiative-task-links';
@@ -21,15 +22,18 @@ interface AppProps extends WeeklyActions {
   readonly view: ReturnType<GoalEditor['view']>;
   readonly measurements: KrValueEditor;
   readonly measurementView: ReturnType<KrValueEditor['view']>;
+  readonly watchKrBlocks: WatchKrBlocks | undefined;
   readonly measurementDrafts: Awaited<ReturnType<typeof listKrValueDrafts>>;
   readonly openMeasurement: (key: string, krKey: string) => void;
+  readonly openAssistant: ((krRef?: string) => void) | undefined;
+  readonly assistantUnavailable: boolean;
   readonly wipeQuestion?: ComponentChildren;
   readonly records: GoalRecords;
   readonly links: LinkedReferences;
   readonly weekly: WeeklyTaskOverviewView | undefined;
   readonly refresh: () => void;
   readonly openTask: (taskId: string) => void;
-  readonly quarter: QuarterReviewProps | undefined;
+  readonly quarter: Omit<QuarterReviewProps, 'watchKrBlocks'> | undefined;
   readonly openQuarter: () => void;
   readonly openSource: (source: string) => void;
   readonly discard: (key: string) => void;
@@ -49,8 +53,11 @@ export function App({
   view,
   measurements,
   measurementView,
+  watchKrBlocks,
   measurementDrafts,
   openMeasurement,
+  openAssistant,
+  assistantUnavailable,
   wipeQuestion,
   records,
   links,
@@ -98,7 +105,12 @@ export function App({
   };
   const measurementCard =
     measurementView.key === view.key && measurementView.ready ? (
-      <KrValues editor={measurements} view={measurementView} />
+      <KrValues
+        editor={measurements}
+        view={measurementView}
+        openAssistant={openAssistant}
+        watchKrBlocks={watchKrBlocks}
+      />
     ) : undefined;
   const form = {
     view,
@@ -134,7 +146,11 @@ export function App({
   );
   const selectedForm = kind ? <LinkForm {...form} links={links} /> : goalForm;
   const review = view.key ? undefined : quarter;
-  const detail = review ? <QuarterReview {...review} /> : selectedForm;
+  const detail = review ? (
+    <QuarterReview {...review} watchKrBlocks={watchKrBlocks} />
+  ) : (
+    selectedForm
+  );
   return (
     <main class="page stack" lang="ru">
       <nav aria-label="Разделы Telos">
@@ -150,6 +166,7 @@ export function App({
       </header>
       {wipeQuestion}
       {!review && message && <p role="status">{message}</p>}
+      {!review && assistantUnavailable && <p role="status">Ассистент недоступен.</p>}
       {!review && readOnly && readOnly !== view.message && (
         <p class="callout callout--warning">{readOnly}</p>
       )}
@@ -157,10 +174,20 @@ export function App({
         detail
       ) : (
         <div class="stack">
-          <div>
+          <div class="row">
             <button type="button" onClick={openQuarter}>
               {quarterReviewTitle}
             </button>
+            {openAssistant && (
+              <button
+                type="button"
+                onClick={() => {
+                  openAssistant();
+                }}
+              >
+                Ассистент
+              </button>
+            )}
           </div>
           {Object.entries(kindLabels).map(([kind, label]) => {
             const recordKind = asKind(kind);

@@ -361,6 +361,7 @@ export interface GoalEditorDependencies {
   readonly onChange?: () => void;
   readonly readForStatus?: EditorFacade['read'];
   readonly onRead?: (snapshot: ReadSnapshot) => void;
+  readonly isCurrentRead?: (snapshot: ReadSnapshot) => boolean;
 }
 
 export interface Submission {

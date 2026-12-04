@@ -1,5 +1,6 @@
 import { canonicalJson } from '../core/records';
 import type { Draft, DraftRead, DraftTransactionRunner, Pending } from './draft-store';
+import type { WIPE_VERSION_KEY } from './draft-wipe';
 
 export const STORE_NAME = 'drafts';
 export const FLUSH_TIMEOUT_MS = 5000;
@@ -192,4 +193,116 @@ export function readIntent(
   return condition?.success === 'removed'
     ? { value, failed, confirmedRemoval: condition.outcome }
     : { value, failed };
+}
+export async function markEmptyDraftStore(
+  run: DraftTransactionRunner,
+  key: typeof WIPE_VERSION_KEY,
+  version: string,
+  expected: string | undefined,
+  current: () => boolean,
+): Promise<void> {
+  let transaction: IDBTransaction | undefined;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      try {
+        transaction?.abort();
+      } catch {
+        /* Already completed. */
+      }
+      resolve();
+    }, FLUSH_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([
+      timeout,
+      run({ kind: 'wipe-mark', key }, (tx) => {
+        transaction = tx;
+        if (expired || !current()) {
+          tx.abort();
+          return Promise.resolve();
+        }
+        return markInTransaction(tx, key, version, expected, () => !expired && current());
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function markInTransaction(
+  tx: IDBTransaction,
+  key: string,
+  version: string,
+  expected: string | undefined,
+  current: () => boolean,
+): Promise<void> {
+  return transact(tx, (store) => {
+    const keys = store.getAllKeys();
+    const marker: IDBRequest<unknown> = store.get(key);
+    marker.onsuccess = () => {
+      try {
+        if (!current() || marker.result !== expected || keys.result.some((row) => row !== key))
+          return;
+        store.put(version, key).onsuccess = () => {
+          if (!current()) tx.abort();
+        };
+      } catch {
+        tx.abort();
+      }
+    };
+    return () => undefined;
+  });
+}
+
+export async function observeEmptyWipe(
+  run: DraftTransactionRunner,
+  readStored: (key: string) => Promise<unknown>,
+  key: typeof WIPE_VERSION_KEY,
+  version: string,
+  current: () => boolean,
+): Promise<void> {
+  if (!current()) return;
+  try {
+    const stored = await readStored(key);
+    if (!current() || stored === version || (stored !== undefined && typeof stored !== 'string'))
+      return;
+    await markEmptyDraftStore(run, key, version, stored, current);
+  } catch {
+    // An unconfirmed observation leaves the owner decision available.
+  }
+}
+
+const DATABASE_NAME = 'sp-telos-drafts';
+
+export function openDatabase(
+  factory: Pick<IDBFactory, 'open'>,
+  invalidate: () => void,
+): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = factory.open(DATABASE_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(STORE_NAME);
+    };
+    request.onerror = () => {
+      reject(request.error ?? new Error('Draft database open failed'));
+    };
+    request.onblocked = () => {
+      request.onsuccess = () => {
+        request.result.close();
+      };
+      reject(new Error('Draft database open is blocked'));
+    };
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onclose = invalidate;
+      database.onversionchange = () => {
+        database.close();
+        invalidate();
+      };
+      resolve(database);
+    };
+  });
 }
