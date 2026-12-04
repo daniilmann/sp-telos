@@ -36,7 +36,7 @@ function View() {
   const [weekly, setWeekly] = useState<WeeklyTaskOverviewView>();
   const { statuses: weeklyStatuses, forms, events: weeklyEvents } = useWeeklyTaskState();
   const [message, setMessage] = useState('Загрузка…');
-  const [hookFailure, setHookFailure] = useState('');
+  const [hookFailure, setHookError] = useState('');
   const [assistantUnavailable, setAssistantUnavailable] = useState(false);
   const [model, setModel] = useState<{
     editor: GoalEditor;
@@ -266,7 +266,7 @@ function View() {
       if (!active || requested !== selection || editor.view().key !== key) return;
       if (isRecordKeyOfKind(key, 'kr')) await measurements.open(key, draftKey);
     }
-    bindViewRefreshHooks(refresh, viewActive, setHookFailure);
+    bindViewRefreshHooks(PluginAPI.registerHook.bind(PluginAPI), refresh, viewActive, setHookError);
     setActions({
       load: refresh,
       ...weeklyUi.actions,

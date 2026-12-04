@@ -1,8 +1,13 @@
+import type { PluginHooks } from '@super-productivity/plugin-api';
 import { requestAssistant, type AssistantHost } from './app/assistant-entry';
 import type { ReadSnapshot } from './platform/facade';
 import { recordAt } from './app/commands';
 import { WIPE_KEY } from './core/records';
-import { settleQuarterRoute, type QuarterReadOutcome } from './app/quarter-review';
+import {
+  settleQuarterRoute,
+  type QuarterReadOutcome,
+  type QuarterRoute,
+} from './app/quarter-review';
 import { DraftWipeQuestion } from './ui/DraftWipeQuestion';
 import { JournalView } from './ui/journal/JournalView';
 import { journalReferenceOptions } from './app/journal-model';
@@ -10,7 +15,6 @@ import type { createJournalEditor, JournalViewState } from './app/journal-editor
 import type { BaseReferences } from './platform/base-references';
 import type { GoalEditor } from './app/goal-editor';
 import type { DraftWipeChoice, DraftWipeView } from './app/draft-wipe';
-import { projectQuarterSnapshot, type QuarterRoute } from './app/quarter-review';
 import { createWeeklyTaskDraft } from './app/weekly-task-draft';
 import {
   createWeeklyTaskOverview,
@@ -157,33 +161,17 @@ export interface ViewActions {
   readonly showGoals: () => void;
 }
 
-export function quarterViewFor(
-  quarter: QuarterRoute,
-  editorKey: string | undefined,
-  hookFailure: string,
-  setQuarter: (update: (route: QuarterRoute) => QuarterRoute) => void,
-  actions: ViewActions,
-) {
-  return quarter.screen === 'quarter' && !editorKey
-    ? {
-        model: projectQuarterSnapshot(quarter.read, quarter.selection.key),
-        hookFailure,
-        onSelect: (key: string | null) => {
-          setQuarter((route) =>
-            route.screen === 'quarter' ? { ...route, selection: { kind: 'explicit', key } } : route,
-          );
-        },
-        onBack: actions.closeQuarter,
-        onClarify: actions.clarifyQuarter,
-      }
-    : undefined;
-}
+type RegisterHook = (hook: PluginHooks, refresh: () => void) => void;
 
-export function bindRefreshHooks(refresh: () => void, onFailure: () => void) {
+export function bindRefreshHooks(
+  registerHook: RegisterHook,
+  refresh: () => void,
+  onFailure: () => void,
+) {
   for (const hook of refreshHooks) {
     if (!isRefreshHook(hook)) continue;
     void Promise.resolve()
-      .then(PluginAPI.registerHook.bind(PluginAPI, hook, refresh))
+      .then(registerHook.bind(undefined, hook, refresh))
       .catch(onFailure);
   }
 }
@@ -297,11 +285,12 @@ export function openAssistantForSnapshot(
 }
 
 export function bindViewRefreshHooks(
+  registerHook: RegisterHook,
   refresh: () => void,
   active: () => boolean,
   setFailure: (message: string) => void,
 ): void {
-  bindRefreshHooks(refresh, () => {
+  bindRefreshHooks(registerHook, refresh, () => {
     if (active()) setFailure('Не удалось подписаться на обновления. Доступно ручное обновление.');
   });
 }
