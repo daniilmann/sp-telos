@@ -44,8 +44,8 @@ it('routes pushes and manual runs on the assistant workflow branch to all three 
   const ref = "github.ref == 'refs/heads/codex/assistant-workflow'";
   expect(branch.on.push.branches).toEqual(['codex/assistant-workflow']);
   expect(branch.on).toHaveProperty('workflow_dispatch');
-  expect(branch.env.FORK_SHA).toBe('d9f86790bde556f54ceb8306576030dcc3a8dde9');
-  expect(branch.env.PACKAGE_VERSION).toBe('20.0.0-fork.9');
+  expect(branch.env.FORK_SHA).toBe('c1bf29b4c121330aea2f449c356758364f4cefa7');
+  expect(branch.env.PACKAGE_VERSION).toBe('20.0.0-fork.11');
   expect(branch.jobs['package-types']?.if).toBe(ref);
   expect(branch.jobs['fork-web']?.if).toBe(ref);
   expect(branch.jobs['branch-gate']?.if).toBe(`always() && ${ref}`);

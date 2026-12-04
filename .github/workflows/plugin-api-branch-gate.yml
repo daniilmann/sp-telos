@@ -13,9 +13,9 @@ defaults:
     shell: bash
 
 env:
-  FORK_SHA: d9f86790bde556f54ceb8306576030dcc3a8dde9
+  FORK_SHA: c1bf29b4c121330aea2f449c356758364f4cefa7
   PACKAGE_NAME: '@super-productivity/plugin-api'
-  PACKAGE_VERSION: 20.0.0-fork.9
+  PACKAGE_VERSION: 20.0.0-fork.11
   HUSKY: '0'
 
 jobs:
